@@ -1,0 +1,1343 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomInt } from 'node:crypto';
+import { PrismaPg } from '@prisma/adapter-pg';
+import {
+  PrismaClient,
+  ListingKind,
+  ListingStatus,
+  UserRole,
+  Prisma,
+} from './generated/prisma/client.js';
+import { v2 as cloudinary } from 'cloudinary';
+import cors from 'cors';
+import express, { NextFunction, Request, RequestHandler, Response } from 'express';
+import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
+import jwt from 'jsonwebtoken';
+import { z } from 'zod';
+
+const PORT = Number(process.env.PORT || 4000);
+const DATABASE_URL = process.env.DATABASE_URL;
+const JWT_SECRET = process.env.JWT_SECRET;
+const ADMIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../public/admin');
+const prisma = DATABASE_URL
+  ? new PrismaClient({ adapter: new PrismaPg({ connectionString: DATABASE_URL }) })
+  : null;
+const app = express();
+
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(helmet());
+app.use(cors({ origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : true }));
+app.post(
+  '/api/webhooks/razorpay',
+  express.raw({ type: 'application/json' }),
+  async (req, res, next) => {
+    try {
+      const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+      const signature = req.header('x-razorpay-signature');
+      if (!secret || !signature || !Buffer.isBuffer(req.body))
+        return res.status(503).json({ error: 'Razorpay webhook verification is not configured.' });
+      const expected = crypto.createHmac('sha256', secret).update(req.body).digest();
+      const supplied = Buffer.from(signature, 'hex');
+      if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied))
+        return res.status(401).json({ error: 'Invalid Razorpay webhook signature.' });
+      const event = JSON.parse(req.body.toString('utf8'));
+      const entity = event.payload?.subscription?.entity;
+      if (typeof entity?.id === 'string') {
+        const cancelAtPeriodEnd = entity.end_at_cycle_end === true || entity.end_at_cycle_end === 1;
+        const statusByEvent: Record<string, string> = {
+          'subscription.activated': 'active',
+          'subscription.charged': 'active',
+          'subscription.updated': String(entity.status || 'pending'),
+          'subscription.authenticated': String(entity.status || 'pending'),
+          'subscription.paused': 'paused',
+          'subscription.resumed': 'active',
+          'subscription.halted': 'halted',
+          'subscription.cancelled': 'cancelled',
+          'subscription.completed': 'completed',
+        };
+        const status = statusByEvent[event.event];
+        if (status) {
+          await db().subscriptionRecord.updateMany({
+            where: { razorpaySubscriptionId: entity.id },
+            data: {
+              status:
+                status === 'cancelled' &&
+                cancelAtPeriodEnd &&
+                typeof entity.current_end === 'number' &&
+                entity.current_end * 1000 > Date.now()
+                  ? 'active'
+                  : status,
+              cancelAtPeriodEnd,
+              ...(typeof entity.current_end === 'number'
+                ? { currentPeriodEndsAt: new Date(entity.current_end * 1000) }
+                : {}),
+            },
+          });
+        }
+      }
+      return res.json({ received: true });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+app.use(express.json({ limit: '1mb' }));
+app.use('/admin', express.static(ADMIN_DIR));
+app.use(
+  '/api/auth',
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+  }),
+);
+type TokenUser = { sub: string; phone: string; role: UserRole };
+type AuthRequest = Request & { auth?: TokenUser };
+type SignupRequest = Request & { signupPhone?: string };
+const asyncRoute =
+  (fn: (req: AuthRequest, res: Response, next: NextFunction) => Promise<any>): RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve()
+      .then(() => fn(req as AuthRequest, res, next))
+      .catch(next);
+  };
+const db = () => {
+  if (!prisma) throw Object.assign(new Error('DATABASE_URL is required'), { status: 503 });
+  return prisma;
+};
+const routeParam = (req: Request, key: string) => {
+  const value = req.params[key];
+  return Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
+};
+const e164 = z
+  .string()
+  .regex(/^\+[1-9]\d{7,14}$/, 'Use an international phone number such as +919876543210');
+const sendCodeSchema = z.object({ phone: e164 });
+const verifySchema = z.object({ phone: e164, code: z.string().regex(/^\d{6}$/) });
+const signupSchema = z
+  .object({
+    name: z.string().trim().min(2).max(80),
+    email: z
+      .string()
+      .trim()
+      .email()
+      .max(254)
+      .transform((value) => value.toLowerCase()),
+    role: z.enum(['CUSTOMER', 'OWNER', 'BROKER']),
+    companyName: z.string().trim().min(2).max(120).optional(),
+  })
+  .strict()
+  .refine(
+    (input) => (input.role === 'BROKER' ? !!input.companyName : input.companyName === undefined),
+    { message: 'A brokerage company name is required for broker accounts.', path: ['companyName'] },
+  );
+const listingCreate = z.object({
+  kind: z.enum(['RENT', 'SALE']),
+  propertyType: z.string().trim().min(2).max(50),
+  title: z.string().trim().min(5).max(120),
+  description: z.string().trim().max(3000).default(''),
+  city: z.string().trim().min(2).max(80),
+  locality: z.string().trim().min(2).max(120),
+  price: z.coerce.number().positive().max(100000000000),
+  bedrooms: z.coerce.number().int().min(0).max(20),
+  bathrooms: z.coerce.number().int().min(0).max(20),
+  areaSqft: z.coerce.number().int().positive().max(1000000),
+  areaType: z.enum(['Carpet', 'Built-up', 'Super built-up']).default('Built-up'),
+  plotAreaSqft: z.coerce.number().int().positive().max(1000000).optional(),
+  balconies: z.coerce.number().int().min(0).max(20).default(0),
+  floorNumber: z.coerce.number().int().min(0).max(200).optional(),
+  totalFloors: z.coerce.number().int().min(1).max(200).optional(),
+  propertyAge: z.string().trim().min(2).max(50).optional(),
+  ownershipType: z.string().trim().min(2).max(50).optional(),
+  facing: z.string().trim().min(2).max(50).optional(),
+  overlooking: z.string().trim().min(2).max(80).optional(),
+  flooring: z.string().trim().min(2).max(50).optional(),
+  furnishing: z.string().trim().min(2).max(50).optional(),
+  parkingSpaces: z.coerce.number().int().min(0).max(50).default(0),
+  securityDeposit: z.coerce.number().min(0).max(100000000000).optional(),
+  maintenance: z.coerce.number().min(0).max(100000000000).optional(),
+  availableFrom: z.coerce.date().optional(),
+  leaseMonths: z.coerce.number().int().min(1).max(120).optional(),
+  tenantPreference: z.string().trim().min(2).max(80).optional(),
+  amenities: z.array(z.string().trim().min(2).max(50)).max(30).default([]),
+  imageUrls: z.array(z.string().url()).max(15).default([]),
+  videoUrls: z.array(z.string().url()).max(3).default([]),
+});
+const phoneHash = (phone: string, code: string) =>
+  crypto.createHash('sha256').update(`${phone}:${code}:${JWT_SECRET}`).digest('hex');
+const emailCodeHash = (email: string, code: string) =>
+  crypto.createHash('sha256').update(`${email}:${code}:${JWT_SECRET}`).digest('hex');
+const makeToken = (user: { id: string; phone: string; role: UserRole }) =>
+  jwt.sign({ sub: user.id, phone: user.phone, role: user.role, emailVerified: true }, JWT_SECRET!, {
+    expiresIn: '30d',
+  });
+const makeSignupToken = (phone: string) =>
+  jwt.sign({ phone, purpose: 'signup' }, JWT_SECRET!, { expiresIn: '10m' });
+const makeEmailVerificationToken = (userId: string) =>
+  jwt.sign({ sub: userId, purpose: 'email-verification' }, JWT_SECRET!, { expiresIn: '30m' });
+const safeUser = (user: {
+  id: string;
+  phone: string;
+  email: string | null;
+  emailVerifiedAt: Date | null;
+  name: string | null;
+  companyName: string | null;
+  role: UserRole;
+  phoneVerifiedAt: Date | null;
+  brokerVerifiedAt: Date | null;
+  createdAt: Date;
+}) => ({
+  id: user.id,
+  phone: user.phone,
+  email: user.email,
+  emailVerifiedAt: user.emailVerifiedAt,
+  name: user.name,
+  companyName: user.companyName,
+  role: user.role,
+  phoneVerifiedAt: user.phoneVerifiedAt,
+  brokerVerifiedAt: user.brokerVerifiedAt,
+  createdAt: user.createdAt,
+});
+const formatListing = (listing: any, includeAdvertiser = false, detailsUnlocked = false) => ({
+  id: listing.id,
+  ownerId: listing.ownerId,
+  kind: listing.kind === 'RENT' ? 'Rent' : 'Sale',
+  propertyType: listing.propertyType,
+  title: listing.title,
+  city: listing.city,
+  locality: listing.locality,
+  price: listing.price.toString(),
+  priceLabel:
+    listing.kind === 'RENT'
+      ? `₹${Number(listing.price).toLocaleString('en-IN')} / month`
+      : `₹${Number(listing.price).toLocaleString('en-IN')}`,
+  areaSqft: listing.areaSqft,
+  areaType: listing.areaType,
+  beds: listing.bedrooms,
+  baths: listing.bathrooms,
+  balconies: listing.balconies,
+  area: `${Number(listing.areaSqft).toLocaleString('en-IN')} sq ft`,
+  tag:
+    listing.owner.role === 'BROKER'
+      ? listing.owner.brokerVerifiedAt
+        ? 'Broker verified'
+        : 'Broker review pending'
+      : 'Owner reviewed',
+  updated: listing.lastConfirmedAt
+    ? `Confirmed ${new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-Math.max(0, Math.floor((Date.now() - new Date(listing.lastConfirmedAt).getTime()) / 86400000)), 'day')}`
+    : 'Awaiting review',
+  image: listing.imageUrls?.[0] || null,
+  imageUrls: detailsUnlocked ? listing.imageUrls : listing.imageUrls?.slice(0, 1) || [],
+  videoUrls: detailsUnlocked ? listing.videoUrls || [] : [],
+  detailsUnlocked,
+  status: listing.status,
+  rejectionReason: listing.rejectionReason,
+  createdAt: listing.createdAt,
+  updatedAt: listing.updatedAt,
+  ...(detailsUnlocked && includeAdvertiser && listing.owner
+    ? {
+        advertiser: {
+          id: listing.owner.id,
+          name: listing.owner.name,
+          phone: listing.owner.phone,
+          email: listing.owner.emailVerifiedAt ? listing.owner.email : null,
+          role: listing.owner.role,
+          phoneVerifiedAt: listing.owner.phoneVerifiedAt,
+          brokerVerifiedAt: listing.owner.brokerVerifiedAt,
+        },
+      }
+    : {}),
+  ...(detailsUnlocked
+    ? {
+        description: listing.description,
+        plotAreaSqft: listing.plotAreaSqft,
+        floorNumber: listing.floorNumber,
+        totalFloors: listing.totalFloors,
+        propertyAge: listing.propertyAge,
+        ownershipType: listing.ownershipType,
+        facing: listing.facing,
+        overlooking: listing.overlooking,
+        flooring: listing.flooring,
+        furnishing: listing.furnishing,
+        parkingSpaces: listing.parkingSpaces,
+        securityDeposit: listing.securityDeposit?.toString() ?? null,
+        maintenance: listing.maintenance?.toString() ?? null,
+        availableFrom: listing.availableFrom,
+        leaseMonths: listing.leaseMonths,
+        tenantPreference: listing.tenantPreference,
+        amenities: listing.amenities,
+      }
+    : {}),
+  ...(typeof listing._count?.views === 'number' ? { viewCount: listing._count.views } : {}),
+});
+
+const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+  const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if (!token)
+    return res.status(401).json({ error: 'Sign in with your verified phone number first.' });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET!);
+    if (
+      typeof payload === 'string' ||
+      typeof payload.sub !== 'string' ||
+      payload.purpose === 'signup' ||
+      payload.purpose === 'email-verification' ||
+      payload.emailVerified !== true
+    ) {
+      return res.status(401).json({ error: 'Session expired. Please verify your phone again.' });
+    }
+    (req as AuthRequest).auth = payload as TokenUser;
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Session expired. Please verify your phone again.' });
+  }
+};
+const optionalAuth = (req: Request, res: Response, next: NextFunction) => {
+  const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if (!token) return next();
+  try {
+    const payload = jwt.verify(token, JWT_SECRET!);
+    if (
+      typeof payload === 'string' ||
+      typeof payload.sub !== 'string' ||
+      payload.purpose === 'signup' ||
+      payload.purpose === 'email-verification' ||
+      payload.emailVerified !== true
+    )
+      return next();
+    (req as AuthRequest).auth = payload as TokenUser;
+    next();
+  } catch {
+    return next();
+  }
+};
+const requireSignupToken = (req: Request, res: Response, next: NextFunction) => {
+  const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if (!token)
+    return res.status(401).json({ error: 'Verify your phone number before creating an account.' });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET!) as { phone?: unknown; purpose?: unknown };
+    if (payload.purpose !== 'signup' || typeof payload.phone !== 'string') {
+      return res
+        .status(401)
+        .json({ error: 'Phone verification expired. Please verify your number again.' });
+    }
+    (req as SignupRequest).signupPhone = payload.phone;
+    next();
+  } catch {
+    return res
+      .status(401)
+      .json({ error: 'Phone verification expired. Please verify your number again.' });
+  }
+};
+const requireEmailVerificationToken = (req: Request, res: Response, next: NextFunction) => {
+  const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if (!token)
+    return res.status(401).json({ error: 'Verify your phone number before verifying your email.' });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET!);
+    if (
+      typeof payload === 'string' ||
+      payload.purpose !== 'email-verification' ||
+      typeof payload.sub !== 'string'
+    ) {
+      return res.status(401).json({ error: 'Email verification expired. Sign in again.' });
+    }
+    (req as AuthRequest).auth = { sub: payload.sub, phone: '', role: UserRole.CUSTOMER };
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Email verification expired. Sign in again.' });
+  }
+};
+const requireAdminKey = (req: Request, res: Response, next: NextFunction) => {
+  const expected = process.env.ADMIN_API_KEY;
+  const supplied = Buffer.from(String(req.header('x-admin-key') || ''));
+  const required = Buffer.from(expected || '');
+  if (
+    !expected ||
+    supplied.length !== required.length ||
+    !crypto.timingSafeEqual(supplied, required)
+  )
+    return res.status(401).json({ error: 'Admin credentials required.' });
+  next();
+};
+const requestProvider = async (url: string, init: RequestInit, provider: string) => {
+  const response = await fetch(url, init);
+  const body = await response.json().catch(() => ({}) as Record<string, unknown>);
+  if (!response.ok)
+    throw Object.assign(new Error(`${provider} request failed (${response.status}).`), {
+      status: 502,
+    });
+  return body as Record<string, any>;
+};
+const msg91Headers = () => {
+  const authKey = process.env.MSG91_AUTH_KEY;
+  if (!authKey) throw Object.assign(new Error('MSG91 is not configured.'), { status: 503 });
+  return { authkey: authKey, 'Content-Type': 'application/json' };
+};
+const isMockMsg91Template = () => process.env.MSG91_TEMPLATE_ID === 'dev_mock_template';
+const msg91Mobile = (phone: string) => phone.slice(1);
+const sendMsg91Code = async (phone: string) => {
+  const templateId = process.env.MSG91_TEMPLATE_ID;
+  if (!templateId)
+    throw Object.assign(new Error('MSG91 OTP template is not configured.'), { status: 503 });
+  const result = await requestProvider(
+    `https://control.msg91.com/api/v5/otp?template_id=${encodeURIComponent(templateId)}&mobile=${encodeURIComponent(msg91Mobile(phone))}&otp_length=6&otp_expiry=10`,
+    { method: 'POST', headers: msg91Headers(), body: JSON.stringify({}) },
+    'MSG91',
+  );
+  if (String(result.type || '').toLowerCase() !== 'success')
+    throw Object.assign(new Error('MSG91 did not accept the OTP request.'), { status: 502 });
+};
+const verifyMsg91Code = async (phone: string, code: string) => {
+  const result = await requestProvider(
+    `https://control.msg91.com/api/v5/otp/verify?mobile=${encodeURIComponent(msg91Mobile(phone))}&otp=${encodeURIComponent(code)}`,
+    { method: 'GET', headers: msg91Headers() },
+    'MSG91',
+  );
+  return String(result.type || '').toLowerCase() === 'success';
+};
+const sendEmailCode = async (userId: string, email: string) => {
+  const { MSG91_AUTH_KEY, MSG91_EMAIL_TEMPLATE_ID, MSG91_FROM_EMAIL } = process.env;
+  if (!MSG91_AUTH_KEY || !MSG91_EMAIL_TEMPLATE_ID || !MSG91_FROM_EMAIL)
+    throw Object.assign(
+      new Error('MSG91 email verification is not configured.'),
+      { status: 503 },
+    );
+  const code = String(randomInt(0, 1000000)).padStart(6, '0');
+  await db().emailOtpChallenge.deleteMany({ where: { userId } });
+  await db().emailOtpChallenge.create({
+    data: {
+      userId,
+      email,
+      codeHash: emailCodeHash(email, code),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    },
+  });
+  const senderDomain = MSG91_FROM_EMAIL.split('@')[1];
+  await requestProvider(
+    'https://control.msg91.com/api/v5/email/send',
+    {
+      method: 'POST',
+      headers: msg91Headers(),
+      body: JSON.stringify({
+        template_id: MSG91_EMAIL_TEMPLATE_ID,
+        ...(senderDomain ? { domain: senderDomain } : {}),
+        from: { email: MSG91_FROM_EMAIL, name: 'Homekind' },
+        recipients: [
+          {
+            to: [{ email, name: '' }],
+            variables: { OTP: code, CODE: code, otp: code, code },
+          },
+        ],
+      }),
+    },
+    'MSG91',
+  );
+};
+
+const subscriptionPlans = [
+  {
+    code: 'CUSTOMER_QUARTERLY',
+    role: 'CUSTOMER',
+    label: 'Quarterly',
+    amount: 19900,
+    period: 'quarter',
+    interval: 3,
+  },
+  {
+    code: 'CUSTOMER_HALFYEARLY',
+    role: 'CUSTOMER',
+    label: 'Half-yearly',
+    amount: 29900,
+    period: 'half-year',
+    interval: 6,
+  },
+  {
+    code: 'OWNER_QUARTERLY',
+    role: 'OWNER',
+    label: 'Quarterly',
+    amount: 49900,
+    period: 'quarter',
+    interval: 3,
+  },
+  {
+    code: 'OWNER_HALFYEARLY',
+    role: 'OWNER',
+    label: 'Half-yearly',
+    amount: 69900,
+    period: 'half-year',
+    interval: 6,
+  },
+] as const;
+const planIdEnvironment: Record<(typeof subscriptionPlans)[number]['code'], string> = {
+  CUSTOMER_QUARTERLY: 'RAZORPAY_PLAN_CUSTOMER_QUARTERLY',
+  CUSTOMER_HALFYEARLY: 'RAZORPAY_PLAN_CUSTOMER_HALFYEARLY',
+  OWNER_QUARTERLY: 'RAZORPAY_PLAN_OWNER_QUARTERLY',
+  OWNER_HALFYEARLY: 'RAZORPAY_PLAN_OWNER_HALFYEARLY',
+};
+const hasActiveSubscription = async (userId: string) =>
+  !!(await db().subscriptionRecord.findFirst({
+    where: {
+      userId,
+      status: 'active',
+      OR: [{ currentPeriodEndsAt: null }, { currentPeriodEndsAt: { gt: new Date() } }],
+    },
+    select: { id: true },
+  }));
+const razorpayRequest = async (pathName: string, method: 'GET' | 'POST', body?: unknown) => {
+  const { RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET } = process.env;
+  if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET)
+    throw Object.assign(new Error('Razorpay is not configured.'), { status: 503 });
+  return requestProvider(
+    `https://api.razorpay.com/v1/${pathName}`,
+    {
+      method,
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64')}`,
+        'Content-Type': 'application/json',
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    },
+    'Razorpay',
+  );
+};
+
+app.get(
+  '/api/health',
+  asyncRoute(async (_req, res) => {
+    await db().$queryRaw`SELECT 1`;
+    res.json({ ok: true, service: 'homekind-api', database: 'connected' });
+  }),
+);
+
+app.post(
+  '/api/uploads/signature',
+  requireAuth,
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 30 }),
+  asyncRoute(async (req, res) => {
+    const { resourceType } = z
+      .object({ resourceType: z.enum(['image', 'video']) })
+      .strict()
+      .parse(req.body);
+    const { CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET } = process.env;
+    if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
+      return res.status(503).json({
+        error:
+          'Cloudinary media uploads are not configured. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in api/.env, then restart the API.',
+      });
+    }
+    const timestamp = Math.floor(Date.now() / 1000);
+    const folder = `homekind/listings/${req.auth!.sub}`;
+    const signature = cloudinary.utils.api_sign_request(
+      { folder, timestamp },
+      CLOUDINARY_API_SECRET,
+    );
+    res.json({
+      cloudName: CLOUDINARY_CLOUD_NAME,
+      apiKey: CLOUDINARY_API_KEY,
+      timestamp,
+      folder,
+      signature,
+      resourceType,
+    });
+  }),
+);
+
+app.post(
+  '/api/auth/request-code',
+  asyncRoute(async (req, res) => {
+    const { phone } = sendCodeSchema.parse(req.body);
+    const mockMsg91Template = process.env.SMS_MODE === 'msg91' && isMockMsg91Template();
+    if (mockMsg91Template && process.env.NODE_ENV === 'production')
+      return res
+        .status(503)
+        .json({ error: 'The MSG91 development template cannot be used in production.' });
+    if (process.env.SMS_MODE === 'msg91' && !mockMsg91Template) {
+      await sendMsg91Code(phone);
+      return res.json({ message: 'Verification code sent by SMS.', expiresInSeconds: 600 });
+    }
+    if (process.env.SMS_MODE !== 'dev' && !mockMsg91Template)
+      return res.status(503).json({ error: 'Set SMS_MODE=msg91 and configure MSG91 credentials.' });
+    if (process.env.NODE_ENV === 'production')
+      return res.status(503).json({ error: 'SMS is not configured.' });
+    const code = String(randomInt(0, 1000000)).padStart(6, '0');
+    const database = db();
+    await database.otpChallenge.deleteMany({ where: { phone } });
+    await database.otpChallenge.create({
+      data: {
+        phone,
+        codeHash: phoneHash(phone, code),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+      },
+    });
+    console.log(`[DEV SMS] ${phone}: ${code} (expires in 10 minutes)`);
+    res.json({
+      message: 'Development verification code created. Check the API terminal.',
+      expiresInSeconds: 600,
+    });
+  }),
+);
+
+app.post(
+  '/api/auth/verify-code',
+  asyncRoute(async (req, res) => {
+    const input = verifySchema.parse(req.body);
+    let verified = false;
+    const mockMsg91Template = process.env.SMS_MODE === 'msg91' && isMockMsg91Template();
+    if (mockMsg91Template && process.env.NODE_ENV === 'production')
+      return res
+        .status(503)
+        .json({ error: 'The MSG91 development template cannot be used in production.' });
+    if (process.env.SMS_MODE === 'msg91' && !mockMsg91Template) {
+      verified = await verifyMsg91Code(input.phone, input.code);
+    } else if (
+      (process.env.SMS_MODE === 'dev' || mockMsg91Template) &&
+      process.env.NODE_ENV !== 'production'
+    ) {
+      const challenge = await db().otpChallenge.findFirst({
+        where: { phone: input.phone },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (challenge && challenge.expiresAt > new Date() && challenge.attempts < 5) {
+        const storedHash = Buffer.from(challenge.codeHash, 'hex');
+        const submittedHash = Buffer.from(phoneHash(input.phone, input.code), 'hex');
+        verified =
+          storedHash.length === submittedHash.length &&
+          crypto.timingSafeEqual(storedHash, submittedHash);
+        await db().otpChallenge.update({
+          where: { id: challenge.id },
+          data: { attempts: { increment: 1 } },
+        });
+        if (verified) await db().otpChallenge.delete({ where: { id: challenge.id } });
+      }
+    } else {
+      return res.status(503).json({ error: 'Set SMS_MODE=msg91 and configure MSG91 credentials.' });
+    }
+    if (!verified)
+      return res
+        .status(400)
+        .json({ error: 'That code is incorrect or expired. Request a new one and try again.' });
+    const existingUser = await db().user.findUnique({ where: { phone: input.phone } });
+    if (!existingUser)
+      return res.json({ accountExists: false, registrationToken: makeSignupToken(input.phone) });
+    const user = await db().user.update({
+      where: { id: existingUser.id },
+      data: { phoneVerifiedAt: new Date() },
+    });
+    if (!user.emailVerifiedAt) {
+      return res.json({
+        accountExists: true,
+        emailVerificationRequired: true,
+        emailVerificationToken: makeEmailVerificationToken(user.id),
+        user: safeUser(user),
+      });
+    }
+    res.json({ accountExists: true, token: makeToken(user), user: safeUser(user) });
+  }),
+);
+app.post(
+  '/api/auth/signup',
+  requireSignupToken,
+  asyncRoute(async (req, res) => {
+    const input = signupSchema.parse(req.body);
+    const phone = (req as SignupRequest).signupPhone!;
+    try {
+      const user = await db().user.create({
+        data: {
+          phone,
+          email: input.email,
+          name: input.name,
+          role: input.role,
+          companyName: input.companyName,
+          phoneVerifiedAt: new Date(),
+        },
+      });
+      await sendEmailCode(user.id, input.email);
+      res.status(201).json({
+        emailVerificationRequired: true,
+        emailVerificationToken: makeEmailVerificationToken(user.id),
+        email: input.email,
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        return res.status(409).json({
+          error: 'That phone number or email address is already associated with an account.',
+        });
+      }
+      throw error;
+    }
+  }),
+);
+app.post(
+  '/api/auth/email/request-code',
+  requireEmailVerificationToken,
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 5 }),
+  asyncRoute(async (req, res) => {
+    const { email } = z
+      .object({
+        email: z
+          .string()
+          .trim()
+          .email()
+          .max(254)
+          .transform((value) => value.toLowerCase()),
+      })
+      .strict()
+      .parse(req.body);
+    const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+    if (user.emailVerifiedAt)
+      return res.status(409).json({ error: 'This account already has a verified email address.' });
+    if (user.email !== email) {
+      const existing = await db().user.findUnique({ where: { email } });
+      if (existing && existing.id !== user.id)
+        return res
+          .status(409)
+          .json({ error: 'That email address is already associated with an account.' });
+      await db().user.update({ where: { id: user.id }, data: { email } });
+    }
+    await sendEmailCode(user.id, email);
+    res.json({ message: 'Email verification code sent.', expiresInSeconds: 600 });
+  }),
+);
+app.post(
+  '/api/auth/email/verify-code',
+  requireEmailVerificationToken,
+  asyncRoute(async (req, res) => {
+    const { code } = z
+      .object({ code: z.string().regex(/^\d{6}$/) })
+      .strict()
+      .parse(req.body);
+    const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!user?.email) return res.status(400).json({ error: 'Request an email code first.' });
+    const challenge = await db().emailOtpChallenge.findFirst({
+      where: { userId: user.id, email: user.email },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!challenge || challenge.expiresAt <= new Date() || challenge.attempts >= 5)
+      return res
+        .status(400)
+        .json({ error: 'That code is incorrect or expired. Request a new one.' });
+    const expected = Buffer.from(challenge.codeHash, 'hex');
+    const supplied = Buffer.from(emailCodeHash(user.email, code), 'hex');
+    const verified =
+      expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+    await db().emailOtpChallenge.update({
+      where: { id: challenge.id },
+      data: { attempts: { increment: 1 } },
+    });
+    if (!verified)
+      return res
+        .status(400)
+        .json({ error: 'That code is incorrect or expired. Request a new one.' });
+    const updatedUser = await db().user.update({
+      where: { id: user.id },
+      data: { emailVerifiedAt: new Date() },
+    });
+    await db().emailOtpChallenge.delete({ where: { id: challenge.id } });
+    res.json({ token: makeToken(updatedUser), user: safeUser(updatedUser) });
+  }),
+);
+
+app.get(
+  '/api/me',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+    res.json({ user: safeUser(user) });
+  }),
+);
+app.patch(
+  '/api/me',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(80).optional(),
+        role: z.enum(['CUSTOMER', 'OWNER', 'BROKER']).optional(),
+      })
+      .strict()
+      .parse(req.body);
+    const user = await db().user.update({ where: { id: req.auth!.sub }, data: parsed });
+    res.json({ user: safeUser(user) });
+  }),
+);
+
+app.get(
+  '/api/listings',
+  optionalAuth,
+  asyncRoute(async (req, res) => {
+    const kind =
+      req.query.kind === 'Rent' ? 'RENT' : req.query.kind === 'Sale' ? 'SALE' : undefined;
+    const where: Prisma.ListingWhereInput = {
+      status: 'ACTIVE',
+      ...(kind ? { kind } : {}),
+      ...(typeof req.query.city === 'string'
+        ? { city: { contains: req.query.city, mode: 'insensitive' } }
+        : {}),
+      ...(typeof req.query.locality === 'string'
+        ? { locality: { contains: req.query.locality, mode: 'insensitive' } }
+        : {}),
+      ...(req.query.bedrooms ? { bedrooms: Number(req.query.bedrooms) } : {}),
+    };
+    const rows = await db().listing.findMany({
+      where,
+      include: { owner: true },
+      orderBy: { lastConfirmedAt: 'desc' },
+      take: 100,
+    });
+    const unlocked = req.auth ? await hasActiveSubscription(req.auth.sub) : false;
+    res.json({
+      listings: rows.map((row) => formatListing(row, false, unlocked)),
+      count: rows.length,
+    });
+  }),
+);
+app.get(
+  '/api/listings/:id',
+  optionalAuth,
+  asyncRoute(async (req, res) => {
+    const listing = await db().listing.findFirst({
+      where: { id: routeParam(req, 'id'), status: 'ACTIVE' },
+      include: { owner: true },
+    });
+    if (!listing) return res.status(404).json({ error: 'Listing not found.' });
+    const unlocked =
+      req.auth?.sub === listing.ownerId ||
+      (!!req.auth && (await hasActiveSubscription(req.auth.sub)));
+    if (req.auth && listing.ownerId !== req.auth.sub) {
+      await db().listingView.upsert({
+        where: { listingId_userId: { listingId: listing.id, userId: req.auth.sub } },
+        update: { visitCount: { increment: 1 }, lastViewedAt: new Date() },
+        create: { listingId: listing.id, userId: req.auth.sub },
+      });
+    }
+    res.json({ listing: formatListing(listing, unlocked, unlocked) });
+  }),
+);
+app.get(
+  '/api/me/listings',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const rows = await db().listing.findMany({
+      where: { ownerId: req.auth!.sub },
+      include: { owner: true, _count: { select: { views: true } } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    res.json({ listings: rows.map((row) => formatListing(row, true, true)) });
+  }),
+);
+app.post(
+  '/api/listings',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const input = listingCreate.parse(req.body);
+    const owner = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!owner?.phoneVerifiedAt)
+      return res.status(403).json({ error: 'Verify your phone before creating a listing.' });
+    if (!['OWNER', 'BROKER'].includes(owner.role))
+      return res
+        .status(403)
+        .json({ error: 'Set your account role to owner or broker before listing a home.' });
+    if (owner.role === 'BROKER' && !owner.brokerVerifiedAt)
+      return res
+        .status(403)
+        .json({ error: 'Broker credentials must be reviewed before you can list properties.' });
+    const { price, securityDeposit, maintenance, ...fields } = input;
+    const listing = await db().listing.create({
+      data: {
+        ...fields,
+        kind: input.kind as ListingKind,
+        price: new Prisma.Decimal(price),
+        ...(securityDeposit !== undefined
+          ? { securityDeposit: new Prisma.Decimal(securityDeposit) }
+          : {}),
+        ...(maintenance !== undefined ? { maintenance: new Prisma.Decimal(maintenance) } : {}),
+        ownerId: owner.id,
+        status: ListingStatus.PENDING,
+      },
+      include: { owner: true },
+    });
+    res.status(201).json({
+      listing: formatListing(listing, false, true),
+      message: 'Listing submitted for verification and review.',
+    });
+  }),
+);
+app.patch(
+  '/api/listings/:id',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const id = routeParam(req, 'id');
+    const input = listingCreate
+      .partial()
+      .extend({ status: z.enum(['PAUSED', 'CLOSED']).optional() })
+      .strict()
+      .parse(req.body);
+    const existing = await db().listing.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Listing not found.' });
+    if (existing.ownerId !== req.auth!.sub)
+      return res.status(403).json({ error: 'You can only edit your own listings.' });
+    const { status, price, securityDeposit, maintenance, ...fields } = input;
+    const listing = await db().listing.update({
+      where: { id },
+      data: {
+        ...fields,
+        ...(price !== undefined ? { price: new Prisma.Decimal(price) } : {}),
+        ...(securityDeposit !== undefined
+          ? { securityDeposit: new Prisma.Decimal(securityDeposit) }
+          : {}),
+        ...(maintenance !== undefined ? { maintenance: new Prisma.Decimal(maintenance) } : {}),
+        ...(status ? { status: status as ListingStatus } : {}),
+      },
+      include: { owner: true },
+    });
+    res.json({ listing: formatListing(listing, false, true) });
+  }),
+);
+app.delete(
+  '/api/listings/:id',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const existing = await db().listing.findUnique({ where: { id: routeParam(req, 'id') } });
+    if (!existing) return res.status(404).json({ error: 'Listing not found.' });
+    if (existing.ownerId !== req.auth!.sub)
+      return res.status(403).json({ error: 'You can only delete your own listings.' });
+    await db().listing.delete({ where: { id: existing.id } });
+    res.json({ ok: true });
+  }),
+);
+
+app.get(
+  '/api/me/saved',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const rows = await db().savedListing.findMany({
+      where: { userId: req.auth!.sub, listing: { status: 'ACTIVE' } },
+      include: { listing: { include: { owner: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    const unlocked = await hasActiveSubscription(req.auth!.sub);
+    res.json({ listings: rows.map((row) => formatListing(row.listing, false, unlocked)) });
+  }),
+);
+app.put(
+  '/api/me/saved/:listingId',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const item = await db().listing.findFirst({
+      where: { id: routeParam(req, 'listingId'), status: 'ACTIVE' },
+    });
+    if (!item) return res.status(404).json({ error: 'Listing not found.' });
+    await db().savedListing.upsert({
+      where: { userId_listingId: { userId: req.auth!.sub, listingId: item.id } },
+      update: {},
+      create: { userId: req.auth!.sub, listingId: item.id },
+    });
+    res.json({ ok: true, saved: true });
+  }),
+);
+app.delete(
+  '/api/me/saved/:listingId',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    await db().savedListing.deleteMany({
+      where: { userId: req.auth!.sub, listingId: routeParam(req, 'listingId') },
+    });
+    res.json({ ok: true, saved: false });
+  }),
+);
+app.post(
+  '/api/listings/:id/enquiries',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const input = z.object({ message: z.string().trim().min(2).max(1000) }).parse(req.body);
+    const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!user?.phoneVerifiedAt || !user.emailVerifiedAt)
+      return res
+        .status(403)
+        .json({ error: 'Verify your phone and email before contacting an advertiser.' });
+    const listing = await db().listing.findFirst({
+      where: { id: routeParam(req, 'id'), status: 'ACTIVE' },
+    });
+    if (!listing) return res.status(404).json({ error: 'Listing not found.' });
+    if (listing.ownerId === user.id)
+      return res.status(400).json({ error: 'You cannot enquire about your own listing.' });
+    if (!(await hasActiveSubscription(user.id)))
+      return res
+        .status(403)
+        .json({ error: 'A subscription is required to contact an advertiser.' });
+    const enquiry = await db().enquiry.create({
+      data: { userId: user.id, listingId: listing.id, message: input.message },
+    });
+    res.status(201).json({ enquiry });
+  }),
+);
+app.get(
+  '/api/me/enquiries',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const rows = await db().enquiry.findMany({
+      where: { userId: req.auth!.sub },
+      include: { listing: { include: { owner: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    const unlocked = await hasActiveSubscription(req.auth!.sub);
+    res.json({
+      enquiries: rows.map((row) => ({
+        ...row,
+        listing: formatListing(row.listing, false, unlocked),
+      })),
+    });
+  }),
+);
+
+app.get(
+  '/api/subscription/plans',
+  asyncRoute(async (_req, res) => {
+    res.json({
+      customer: subscriptionPlans
+        .filter((plan) => plan.role === 'CUSTOMER')
+        .map(({ code, label, amount, period }) => ({
+          code,
+          label,
+          amount: amount / 100,
+          currency: 'INR',
+          period,
+        })),
+      owner: subscriptionPlans
+        .filter((plan) => plan.role === 'OWNER')
+        .map(({ code, label, amount, period }) => ({
+          code,
+          label,
+          amount: amount / 100,
+          currency: 'INR',
+          period,
+        })),
+    });
+  }),
+);
+app.get(
+  '/api/me/subscription',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!user?.emailVerifiedAt)
+      return res.status(403).json({ error: 'Verify your email before managing a subscription.' });
+    let subscription = await db().subscriptionRecord.findFirst({
+      where: { userId: user.id },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (subscription && ['created', 'pending', 'authenticated'].includes(subscription.status)) {
+      const current = await razorpayRequest(
+        `subscriptions/${encodeURIComponent(subscription.razorpaySubscriptionId)}`,
+        'GET',
+      );
+      if (typeof current.status === 'string') {
+        subscription = await db().subscriptionRecord.update({
+          where: { id: subscription.id },
+          data: {
+            status: current.status,
+            ...(typeof current.current_end === 'number'
+              ? { currentPeriodEndsAt: new Date(current.current_end * 1000) }
+              : {}),
+          },
+        });
+      }
+    }
+    const active = await hasActiveSubscription(user.id);
+    const role = user.role === 'CUSTOMER' ? 'CUSTOMER' : 'OWNER';
+    const plans = subscriptionPlans
+      .filter((plan) => plan.role === role)
+      .map(({ code, label, amount, period }) => ({
+        code,
+        label,
+        amount: amount / 100,
+        currency: 'INR',
+        period,
+      }));
+    res.json({
+      active,
+      plans,
+      subscription: subscription
+        ? {
+            status: subscription.status,
+            planCode: subscription.planCode,
+            cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+            currentPeriodEndsAt: subscription.currentPeriodEndsAt,
+          }
+        : null,
+    });
+  }),
+);
+app.post(
+  '/api/me/subscription',
+  requireAuth,
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 5 }),
+  asyncRoute(async (req, res) => {
+    const { planCode } = z
+      .object({
+        planCode: z.enum([
+          'CUSTOMER_QUARTERLY',
+          'CUSTOMER_HALFYEARLY',
+          'OWNER_QUARTERLY',
+          'OWNER_HALFYEARLY',
+        ]),
+      })
+      .strict()
+      .parse(req.body);
+    const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
+    if (!user?.emailVerifiedAt)
+      return res.status(403).json({ error: 'Verify your email before subscribing.' });
+    if (await hasActiveSubscription(user.id))
+      return res.status(409).json({ error: 'Your account already has an active subscription.' });
+    const expectedRole = user.role === 'CUSTOMER' ? 'CUSTOMER' : 'OWNER';
+    const plan = subscriptionPlans.find(
+      (item) => item.code === planCode && item.role === expectedRole,
+    );
+    if (!plan)
+      return res.status(400).json({ error: 'That plan is not available for your account role.' });
+    const pending = await db().subscriptionRecord.findFirst({
+      where: {
+        userId: user.id,
+        status: { in: ['created', 'pending', 'authenticated'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (pending) {
+      const current = await razorpayRequest(
+        `subscriptions/${encodeURIComponent(pending.razorpaySubscriptionId)}`,
+        'GET',
+      );
+      if (current.status === 'active') {
+        await db().subscriptionRecord.update({
+          where: { id: pending.id },
+          data: {
+            status: 'active',
+            ...(typeof current.current_end === 'number'
+              ? { currentPeriodEndsAt: new Date(current.current_end * 1000) }
+              : {}),
+          },
+        });
+        return res.status(409).json({ error: 'Your subscription is active. Refresh your access.' });
+      }
+      if (pending.planCode !== plan.code)
+        return res.status(409).json({
+          error:
+            'Finish or wait for your existing subscription checkout before choosing another plan.',
+        });
+      if (typeof current.short_url === 'string')
+        return res.json({ checkoutUrl: current.short_url });
+      await db().subscriptionRecord.update({
+        where: { id: pending.id },
+        data: { status: String(current.status || 'pending') },
+      });
+    }
+    const environmentName = planIdEnvironment[plan.code];
+    const planId = process.env[environmentName];
+    if (!planId)
+      return res
+        .status(503)
+        .json({ error: `Configure ${environmentName} with the matching Razorpay plan ID.` });
+    const configuredPlan = await razorpayRequest(`plans/${encodeURIComponent(planId)}`, 'GET');
+    if (
+      configuredPlan.item?.amount !== plan.amount ||
+      configuredPlan.item?.currency !== 'INR' ||
+      configuredPlan.period !== 'monthly' ||
+      configuredPlan.interval !== plan.interval
+    )
+      return res.status(503).json({
+        error: `${environmentName} does not match the advertised price and billing interval.`,
+      });
+    const created = await razorpayRequest('subscriptions', 'POST', {
+      plan_id: planId,
+      total_count: 100,
+      quantity: 1,
+      customer_notify: 1,
+      notes: { homekind_user_id: user.id, homekind_plan_code: plan.code },
+    });
+    if (typeof created.id !== 'string' || typeof created.short_url !== 'string')
+      throw Object.assign(new Error('Razorpay did not return a subscription checkout URL.'), {
+        status: 502,
+      });
+    await db().subscriptionRecord.create({
+      data: {
+        userId: user.id,
+        razorpaySubscriptionId: created.id,
+        planCode: plan.code,
+        status: String(created.status || 'pending'),
+        ...(typeof created.current_end === 'number'
+          ? { currentPeriodEndsAt: new Date(created.current_end * 1000) }
+          : {}),
+      },
+    });
+    res.status(201).json({ checkoutUrl: created.short_url });
+  }),
+);
+app.post(
+  '/api/me/subscription/cancel',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const subscription = await db().subscriptionRecord.findFirst({
+      where: {
+        userId: req.auth!.sub,
+        status: 'active',
+        cancelAtPeriodEnd: false,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!subscription)
+      return res.status(404).json({ error: 'No active subscription can be cancelled.' });
+    const result = await razorpayRequest(
+      `subscriptions/${encodeURIComponent(subscription.razorpaySubscriptionId)}/cancel`,
+      'POST',
+      { cancel_at_cycle_end: 1 },
+    );
+    const updated = await db().subscriptionRecord.update({
+      where: { id: subscription.id },
+      data: {
+        cancelAtPeriodEnd: true,
+        ...(typeof result.current_end === 'number'
+          ? { currentPeriodEndsAt: new Date(result.current_end * 1000) }
+          : {}),
+      },
+    });
+    res.json({
+      subscription: {
+        status: updated.status,
+        planCode: updated.planCode,
+        cancelAtPeriodEnd: updated.cancelAtPeriodEnd,
+        currentPeriodEndsAt: updated.currentPeriodEndsAt,
+      },
+    });
+  }),
+);
+
+app.get(
+  '/api/admin/listings',
+  requireAdminKey,
+  asyncRoute(async (req, res) => {
+    const status =
+      typeof req.query.status === 'string' &&
+      ['PENDING', 'ACTIVE', 'PAUSED', 'CLOSED', 'REJECTED'].includes(req.query.status)
+        ? (req.query.status as ListingStatus)
+        : ListingStatus.PENDING;
+    const rows = await db().listing.findMany({
+      where: { status },
+      include: { owner: true },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    });
+    res.json({ listings: rows.map((row) => formatListing(row, true, true)) });
+  }),
+);
+app.get(
+  '/api/admin/brokers/pending',
+  requireAdminKey,
+  asyncRoute(async (_req, res) => {
+    const users = await db().user.findMany({
+      where: { role: 'BROKER', brokerVerifiedAt: null },
+      select: {
+        id: true,
+        name: true,
+        companyName: true,
+        phone: true,
+        phoneVerifiedAt: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    });
+    res.json({ users });
+  }),
+);
+app.patch(
+  '/api/admin/listings/:id/review',
+  requireAdminKey,
+  asyncRoute(async (req, res) => {
+    const input = z
+      .object({ status: z.enum(['ACTIVE', 'REJECTED']), reason: z.string().max(500).optional() })
+      .parse(req.body);
+    if (input.status === 'ACTIVE') {
+      const reviewTarget = await db().listing.findUnique({
+        where: { id: routeParam(req, 'id') },
+        include: { owner: true },
+      });
+      if (!reviewTarget) return res.status(404).json({ error: 'Listing not found.' });
+      if (reviewTarget.owner.role === 'BROKER' && !reviewTarget.owner.brokerVerifiedAt)
+        return res
+          .status(409)
+          .json({ error: 'Verify broker credentials before approving this listing.' });
+    }
+    const listing = await db().$transaction(async (tx) => {
+      const updated = await tx.listing.update({
+        where: { id: routeParam(req, 'id') },
+        data: {
+          status: input.status,
+          lastConfirmedAt: input.status === 'ACTIVE' ? new Date() : undefined,
+          rejectionReason:
+            input.status === 'REJECTED'
+              ? input.reason || 'Please update your listing details.'
+              : null,
+        },
+        include: { owner: true },
+      });
+      await tx.listingReview.create({
+        data: { listingId: updated.id, status: input.status, reason: input.reason || null },
+      });
+      return updated;
+    });
+    res.json({ listing: formatListing(listing, false, true) });
+  }),
+);
+app.patch(
+  '/api/admin/users/:id/verify-broker',
+  requireAdminKey,
+  asyncRoute(async (req, res) => {
+    const target = await db().user.findUnique({ where: { id: routeParam(req, 'id') } });
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    if (target.role !== 'BROKER')
+      return res
+        .status(400)
+        .json({ error: 'Only broker accounts can be marked as broker verified.' });
+    const user = await db().user.update({
+      where: { id: routeParam(req, 'id') },
+      data: { brokerVerifiedAt: new Date() },
+    });
+    res.json({ user: safeUser(user) });
+  }),
+);
+
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof z.ZodError)
+    return res.status(400).json({
+      error: 'Please check the submitted fields.',
+      details: err.issues.map((issue) => ({
+        field: issue.path.join('.'),
+        message: issue.message,
+      })),
+    });
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')
+    return res.status(409).json({ error: 'That record already exists.' });
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025')
+    return res.status(404).json({ error: 'Record not found.' });
+  const status = Number(err.status) || 500;
+  if (status >= 500) console.error(err);
+  res.status(status).json({
+    error:
+      status >= 500 ? 'Something went wrong. Check the API terminal for details.' : err.message,
+  });
+});
+
+if (!JWT_SECRET || JWT_SECRET.length < 32)
+  throw new Error('Set JWT_SECRET to a random string with at least 32 characters.');
+if (!DATABASE_URL) throw new Error('Set DATABASE_URL before starting Homekind API.');
+app.listen(PORT, '0.0.0.0', () => console.log(`Homekind API listening on 0.0.0.0:${PORT}`));

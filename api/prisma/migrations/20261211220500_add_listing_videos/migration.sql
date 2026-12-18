@@ -1,0 +1,2 @@
+ALTER TABLE "Listing"
+ADD COLUMN "videoUrls" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

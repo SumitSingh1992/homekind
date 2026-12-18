@@ -1,0 +1,14 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: homekind
+      POSTGRES_PASSWORD: homekind_dev
+      POSTGRES_DB: homekind
+    ports:
+      - "5432:5432"
+    volumes:
+      - homekind_pg:/var/lib/postgresql/data
+volumes:
+  homekind_pg:
