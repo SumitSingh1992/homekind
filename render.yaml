@@ -5,7 +5,12 @@ services:
     plan: free
     rootDir: api
     buildCommand: npm ci --include=dev && npx prisma generate
-    startCommand: npx prisma migrate deploy && npm run db:seed && npm run start
+    startCommand: >-
+      for attempt in 1 2 3 4 5; do
+      npx prisma migrate deploy && break;
+      if [ "$attempt" -eq 5 ]; then exit 1; fi;
+      sleep 10;
+      done && npm run db:seed && npm run start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
