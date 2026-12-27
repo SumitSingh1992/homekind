@@ -87,7 +87,7 @@ Scan the Expo QR code with Expo Go. If the API is unavailable, the app displays 
 
 Keep all provider credentials in `api/.env`; never add them to the Expo app or an `EXPO_PUBLIC_` variable.
 
-- **MSG91:** set `SMS_MODE=msg91`, `MSG91_AUTH_KEY`, and an approved `MSG91_TEMPLATE_ID` for SMS OTP. In non-production, set `MSG91_TEMPLATE_ID=dev_mock_template` to skip MSG91 and print test OTPs in the API terminal; this placeholder is rejected in production. Set `MSG91_EMAIL_TEMPLATE_ID` and `MSG91_FROM_EMAIL` for email verification. Configure the templates with the six-digit OTP variable and verify the sender domain. Email codes expire after ten minutes and allow up to five attempts.
+- **MSG91:** set `SMS_MODE=msg91`, `MSG91_AUTH_KEY`, and an approved `MSG91_TEMPLATE_ID` for production SMS OTP. In local development, `SMS_MODE=dev` prints a random test code in the API terminal. The staging service instead accepts a fixed code only for explicitly allowlisted test phone numbers; it never returns that code in an API response. Set `MSG91_EMAIL_TEMPLATE_ID` and `MSG91_FROM_EMAIL` for email verification. Configure the email template with the six-digit OTP variable and verify the sender domain. Email codes expire after ten minutes and allow up to five attempts.
 - **Razorpay:** switch the Dashboard to **Test Mode**, generate a test API key pair, and set `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, and `RAZORPAY_KEY_SECRET` in `api/.env`. Test keys use the `rzp_test_` prefix; the API rejects keys that do not match the configured mode. Enable automatic payment capture because access is granted only for captured payments. Configure the Test Mode webhook at `POST /api/webhooks/razorpay`, set its secret as `RAZORPAY_WEBHOOK_SECRET`, and subscribe to `payment.captured` and `payment.failed`. A public HTTPS URL or tunnel is needed for Razorpay to reach a local API; the app can also refresh payment status from the Orders API.
 
 The app creates one-time INR orders for the quarterly and half-year access passes; no Razorpay subscription plans or auto-renewals are used. A captured payment unlocks listing details for three or six months. For web, Standard Checkout is loaded from Razorpay. Expo Go cannot load the native Razorpay SDK. For web checkout testing, run `npm run web`. For Android on a development machine, run `npx expo run:android`. On macOS with Xcode, iOS can be built with `npx expo run:ios`.
@@ -98,9 +98,9 @@ Configure the Test Mode Razorpay webhook to call `POST /api/webhooks/razorpay` f
 
 ## Admin dashboard and verification review
 
-Start the API, then open **`http://localhost:4000/admin/`** in a browser on the same computer. For a remote VS Code/Codespaces session, open the forwarded port 4000 URL and add `/admin/` (for example, `https://<forwarded-api-address>/admin/`). In the dashboard, enter the same API address and the `ADMIN_API_KEY` from `mobile-app/api/.env`, then choose **Load review queue**. Keep the key private; it stays in the current browser tab and is not saved.
+Start the API, then open **`http://localhost:4000/admin/`** in a browser on the same computer. For a remote VS Code/Codespaces session, open the forwarded port 4000 URL and add `/admin/` (for example, `https://<forwarded-api-address>/admin/`). In the dashboard, enter the API address and the `ADMIN_API_KEY` from the API environment, then choose **Connect and load data**. Keep the key private; it stays in the current browser tab and is not saved.
 
-The dashboard shows pending advertisements. Admins can approve or reject listings after checking the supplied evidence outside the dashboard. The API routes remain available for scripted use. For example:
+The dashboard retains the pending-advertisement approval/rejection queue and adds read-only, paginated lists for users/owners, properties, enquiries, access payments, subscriptions, listing views, and review history. Contact details are visible to anyone who has the admin key. OTP challenges and authentication secrets are never shown. Admins can approve or reject listings after checking the supplied evidence outside the dashboard. The API routes remain available for scripted use. For example:
 
 ```powershell
 $headers = @{ 'x-admin-key' = 'YOUR_ADMIN_API_KEY' }
@@ -112,9 +112,10 @@ List the pending moderation queue with `GET /api/admin/listings?status=PENDING`.
 
 ## API routes
 
-- `POST /api/auth/request-code`, `POST /api/auth/verify-code` — send and verify MSG91 or development phone OTP.
+- `POST /api/auth/request-code`, `POST /api/auth/verify-code` — send and verify MSG91, development, or staging-allowlisted phone OTP.
 - `POST /api/auth/signup` — create an account and send its required email verification code.
 - `POST /api/auth/email/request-code`, `POST /api/auth/email/verify-code` — verify email and issue a session token.
+- `GET /api/admin/records/:section?limit=50&offset=0` — key-protected, paginated business records (`users`, `listings`, `enquiries`, `access_payments`, `subscriptions`, `listing_views`, `listing_reviews`).
 - `GET /api/me`, `PATCH /api/me` — profile and account role.
 - `GET /api/listings`, `GET /api/listings/:id` — published inventory. Teaser details are public; full details and advertiser contacts require an unexpired access pass. Optional filters: `kind=Rent|Sale`, `city`, `locality`, `bedrooms`.
 - `GET /api/me/listings`, `POST /api/listings`, `PATCH /api/listings/:id`, `DELETE /api/listings/:id` — listing CRUD; owner-only mutations. Owner listings include aggregate unique-view counts, not identities.
@@ -129,19 +130,26 @@ List the pending moderation queue with `GET /api/admin/listings?status=PENDING`.
 
 ## Deploy a shared Android test build
 
-The APK needs a reachable API and database; it cannot use an API running on a computer that is off. For a hosted test, this repository includes a Render Blueprint for the API. Create a PostgreSQL database in Neon, copy its connection string (including `sslmode=require`), then create a Render Blueprint from this repository and set `DATABASE_URL` when prompted. The Blueprint runs Prisma migrations on startup and generates separate `JWT_SECRET` and `ADMIN_API_KEY` values.
+The APK needs a reachable API and database; it cannot use an API running on a computer that is off. For a hosted test, this repository includes a Render Blueprint with separate production and staging API services. Create a **separate Neon database or branch for staging**; never point the staging service at the production database. Set each service's `DATABASE_URL` to its own database connection string (including `sslmode=require`). The Blueprint runs Prisma migrations on startup and generates separate `JWT_SECRET` and `ADMIN_API_KEY` values.
 
-Set the MSG91 credentials and templates in the Render service environment so testers can complete phone and email verification. Razorpay variables are configured for Test Mode; enter test keys and a webhook secret there to test checkout. Add Cloudinary credentials if testers need to upload listing photos or videos. Keep all provider secrets in the hosting dashboard, never in the mobile app or Git.
+The staging service has `ENABLE_MOCK_OTP=true` and `SMS_MODE=dev`. In its Render environment, set:
+
+- `STAGING_OTP_CODE` to a six-digit test code, and `STAGING_OTP_PHONE_ALLOWLIST` to one or more dedicated E.164 test numbers separated by commas.
+- `MSG91_AUTH_KEY`, `MSG91_EMAIL_TEMPLATE_ID`, and `MSG91_FROM_EMAIL` so new staging accounts can complete the existing email-verification step.
+
+The fixed phone code works only on the staging service, only for numbers in its allowlist, and only after requesting a code. It expires after ten minutes, allows up to five attempts, and is consumed after successful verification. Use test numbers and a separate staging database; do not include real customer numbers or production data. Testers need to receive the code through a private channel. The app still asks for this phone code first; the MSG91 email code verifies the account afterward. The staging service does not send SMS and does not expose OTPs in responses or headers.
+
+Production SMS remains blocked until a real approved MSG91 OTP template is configured. Razorpay variables are configured for Test Mode; enter test keys and a webhook secret in the staging service to test checkout. Add Cloudinary credentials if testers need to upload listing photos or videos. Keep all provider secrets in the hosting dashboard, never in the mobile app or Git.
 
 The preview service runs the idempotent sample-data seed after migrations on startup, so the fresh test database includes demo listings without needing a paid Render shell.
 
-Set `EXPO_PUBLIC_API_URL` in the EAS `preview` environment to the deployed API URL, then build and share an internal Android preview:
+Set `EXPO_PUBLIC_API_URL` in the EAS `preview` environment to the **staging** API URL shown by Render, then build and share an internal Android preview:
 
 ```sh
 npx eas-cli@latest build --profile preview --platform android
 ```
 
-Free hosting instances may sleep when idle, so the first API request can take longer. The Android build itself runs on EAS; testers do not need your computer or Expo Metro server running.
+Free hosting instances may sleep when idle, so the first API request can take longer. The Android build itself runs on EAS; testers do not need your computer or Expo Metro server running. Do not disable MSG91 Authkey IP security as a precaution; staging SMS uses no MSG91 request. If MSG91 email requests later fail with a specific IP restriction error, address that with MSG91 using the hosting plan's supported IP controls rather than broadly disabling the restriction.
 
 ## Notes before a public launch
 

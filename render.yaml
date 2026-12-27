@@ -45,3 +45,55 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+  - type: web
+    name: matchmynest-api-staging
+    runtime: node
+    plan: free
+    rootDir: api
+    buildCommand: npm ci --include=dev && npx prisma generate
+    startCommand: >-
+      for attempt in 1 2 3 4 5; do
+      npx prisma migrate deploy && break;
+      if [ "$attempt" -eq 5 ]; then exit 1; fi;
+      sleep 10;
+      done && npm run db:seed && npm run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_ENV
+        value: staging
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: SMS_MODE
+        value: dev
+      - key: ENABLE_MOCK_OTP
+        value: "true"
+      - key: STAGING_OTP_CODE
+        sync: false
+      - key: STAGING_OTP_PHONE_ALLOWLIST
+        sync: false
+      - key: MSG91_AUTH_KEY
+        sync: false
+      - key: MSG91_EMAIL_TEMPLATE_ID
+        sync: false
+      - key: MSG91_FROM_EMAIL
+        sync: false
+      - key: RAZORPAY_MODE
+        value: test
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false

@@ -181,6 +181,55 @@ const phoneHash = (phone: string, code: string) =>
   crypto.createHash('sha256').update(`${phone}:${code}:${JWT_SECRET}`).digest('hex');
 const emailCodeHash = (email: string, code: string) =>
   crypto.createHash('sha256').update(`${email}:${code}:${JWT_SECRET}`).digest('hex');
+const getStagingOtpSettings = () => {
+  if (process.env.ENABLE_MOCK_OTP !== 'true') return null;
+  if (
+    process.env.APP_ENV !== 'staging' ||
+    (process.env.RENDER_SERVICE_NAME &&
+      process.env.RENDER_SERVICE_NAME !== 'matchmynest-api-staging')
+  )
+    throw Object.assign(new Error('Mock OTP can only be enabled for staging.'), { status: 503 });
+  const code = process.env.STAGING_OTP_CODE || '';
+  const phones = (process.env.STAGING_OTP_PHONE_ALLOWLIST || '')
+    .split(',')
+    .map((phone) => phone.trim())
+    .filter(Boolean);
+  if (
+    !/^\d{6}$/.test(code) ||
+    phones.length === 0 ||
+    phones.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))
+  )
+    throw Object.assign(new Error('Staging mock OTP is not fully configured.'), { status: 503 });
+  return { code, phones: new Set(phones) };
+};
+const createPhoneOtpChallenge = async (phone: string, code: string) => {
+  const database = db();
+  await database.otpChallenge.deleteMany({ where: { phone } });
+  await database.otpChallenge.create({
+    data: {
+      phone,
+      codeHash: phoneHash(phone, code),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    },
+  });
+};
+const verifyPhoneOtpChallenge = async (phone: string, code: string) => {
+  const challenge = await db().otpChallenge.findFirst({
+    where: { phone },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (!challenge || challenge.expiresAt <= new Date() || challenge.attempts >= 5) return false;
+  const storedHash = Buffer.from(challenge.codeHash, 'hex');
+  const submittedHash = Buffer.from(phoneHash(phone, code), 'hex');
+  const verified =
+    storedHash.length === submittedHash.length && crypto.timingSafeEqual(storedHash, submittedHash);
+  await db().otpChallenge.update({
+    where: { id: challenge.id },
+    data: { attempts: { increment: 1 } },
+  });
+  if (verified) await db().otpChallenge.delete({ where: { id: challenge.id } });
+  return verified;
+};
 const makeToken = (user: { id: string; phone: string; role: UserRole }) =>
   jwt.sign({ sub: user.id, phone: user.phone, role: user.role, emailVerified: true }, JWT_SECRET!, {
     expiresIn: '30d',
@@ -648,6 +697,13 @@ app.post(
   '/api/auth/request-code',
   asyncRoute(async (req, res) => {
     const { phone } = sendCodeSchema.parse(req.body);
+    const stagingOtp = getStagingOtpSettings();
+    if (stagingOtp) {
+      if (!stagingOtp.phones.has(phone))
+        return res.status(403).json({ error: 'This phone number is not enabled for staging OTP.' });
+      await createPhoneOtpChallenge(phone, stagingOtp.code);
+      return res.json({ message: 'Staging verification code sent.', expiresInSeconds: 600 });
+    }
     const mockMsg91Template = process.env.SMS_MODE === 'msg91' && isMockMsg91Template();
     if (mockMsg91Template && process.env.NODE_ENV === 'production')
       return res
@@ -662,15 +718,7 @@ app.post(
     if (process.env.NODE_ENV === 'production')
       return res.status(503).json({ error: 'SMS is not configured.' });
     const code = String(randomInt(0, 1000000)).padStart(6, '0');
-    const database = db();
-    await database.otpChallenge.deleteMany({ where: { phone } });
-    await database.otpChallenge.create({
-      data: {
-        phone,
-        codeHash: phoneHash(phone, code),
-        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-      },
-    });
+    await createPhoneOtpChallenge(phone, code);
     console.log(`[DEV SMS] ${phone}: ${code} (expires in 10 minutes)`);
     res.json({
       message: 'Development verification code created. Check the API terminal.',
@@ -684,33 +732,23 @@ app.post(
   asyncRoute(async (req, res) => {
     const input = verifySchema.parse(req.body);
     let verified = false;
+    const stagingOtp = getStagingOtpSettings();
     const mockMsg91Template = process.env.SMS_MODE === 'msg91' && isMockMsg91Template();
-    if (mockMsg91Template && process.env.NODE_ENV === 'production')
+    if (stagingOtp) {
+      if (!stagingOtp.phones.has(input.phone))
+        return res.status(403).json({ error: 'This phone number is not enabled for staging OTP.' });
+      verified = await verifyPhoneOtpChallenge(input.phone, input.code);
+    } else if (mockMsg91Template && process.env.NODE_ENV === 'production')
       return res
         .status(503)
         .json({ error: 'The MSG91 development template cannot be used in production.' });
-    if (process.env.SMS_MODE === 'msg91' && !mockMsg91Template) {
+    else if (process.env.SMS_MODE === 'msg91' && !mockMsg91Template) {
       verified = await verifyMsg91Code(input.phone, input.code);
     } else if (
       (process.env.SMS_MODE === 'dev' || mockMsg91Template) &&
       process.env.NODE_ENV !== 'production'
     ) {
-      const challenge = await db().otpChallenge.findFirst({
-        where: { phone: input.phone },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (challenge && challenge.expiresAt > new Date() && challenge.attempts < 5) {
-        const storedHash = Buffer.from(challenge.codeHash, 'hex');
-        const submittedHash = Buffer.from(phoneHash(input.phone, input.code), 'hex');
-        verified =
-          storedHash.length === submittedHash.length &&
-          crypto.timingSafeEqual(storedHash, submittedHash);
-        await db().otpChallenge.update({
-          where: { id: challenge.id },
-          data: { attempts: { increment: 1 } },
-        });
-        if (verified) await db().otpChallenge.delete({ where: { id: challenge.id } });
-      }
+      verified = await verifyPhoneOtpChallenge(input.phone, input.code);
     } else {
       return res.status(503).json({ error: 'Set SMS_MODE=msg91 and configure MSG91 credentials.' });
     }
@@ -1350,6 +1388,7 @@ app.get(
   '/api/admin/listings',
   requireAdminKey,
   asyncRoute(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const status =
       typeof req.query.status === 'string' &&
       ['PENDING', 'ACTIVE', 'PAUSED', 'CLOSED', 'REJECTED'].includes(req.query.status)
@@ -1362,6 +1401,219 @@ app.get(
       take: 100,
     });
     res.json({ listings: rows.map((row) => formatListing(row, true, true)) });
+  }),
+);
+app.get(
+  '/api/admin/records/:section',
+  requireAdminKey,
+  asyncRoute(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const section = z
+      .enum([
+        'users',
+        'listings',
+        'enquiries',
+        'access_payments',
+        'subscriptions',
+        'listing_views',
+        'listing_reviews',
+      ])
+      .parse(routeParam(req, 'section'));
+    const { limit, offset } = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(100).default(50),
+        offset: z.coerce.number().int().min(0).max(100000).default(0),
+      })
+      .parse(req.query);
+    const database = db();
+    let records: unknown[];
+    let total: number;
+    switch (section) {
+      case 'users': {
+        const select = {
+          id: true,
+          name: true,
+          role: true,
+          phone: true,
+          email: true,
+          phoneVerifiedAt: true,
+          emailVerifiedAt: true,
+          createdAt: true,
+          updatedAt: true,
+          _count: {
+            select: { listings: true, enquiries: true, accessPayments: true, subscriptions: true },
+          },
+        } as const;
+        [records, total] = await Promise.all([
+          database.user.findMany({
+            select,
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.user.count(),
+        ]);
+        break;
+      }
+      case 'listings': {
+        const [rows, count] = await Promise.all([
+          database.listing.findMany({
+            include: {
+              owner: {
+                select: {
+                  id: true,
+                  name: true,
+                  phone: true,
+                  email: true,
+                  role: true,
+                  phoneVerifiedAt: true,
+                },
+              },
+              _count: { select: { views: true, enquiries: true, savedBy: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.listing.count(),
+        ]);
+        records = rows.map((row) => {
+          const formatted = formatListing(row, true, true);
+          return {
+            ...formatted,
+            advertiser: row.owner
+              ? { ...formatted.advertiser, email: row.owner.email }
+              : null,
+            enquiryCount: row._count.enquiries,
+            savedCount: row._count.savedBy,
+          };
+        });
+        total = count;
+        break;
+      }
+      case 'enquiries': {
+        [records, total] = await Promise.all([
+          database.enquiry.findMany({
+            select: {
+              id: true,
+              message: true,
+              createdAt: true,
+              user: { select: { id: true, name: true, phone: true, email: true } },
+              listing: { select: { id: true, title: true, city: true, locality: true, status: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.enquiry.count(),
+        ]);
+        break;
+      }
+      case 'access_payments': {
+        [records, total] = await Promise.all([
+          database.accessPayment.findMany({
+            select: {
+              id: true,
+              razorpayOrderId: true,
+              razorpayPaymentId: true,
+              planCode: true,
+              amount: true,
+              currency: true,
+              status: true,
+              currentPeriodEndsAt: true,
+              createdAt: true,
+              user: { select: { id: true, name: true, phone: true, email: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.accessPayment.count(),
+        ]);
+        break;
+      }
+      case 'subscriptions': {
+        [records, total] = await Promise.all([
+          database.subscriptionRecord.findMany({
+            select: {
+              id: true,
+              razorpaySubscriptionId: true,
+              planCode: true,
+              status: true,
+              cancelAtPeriodEnd: true,
+              currentPeriodEndsAt: true,
+              createdAt: true,
+              user: { select: { id: true, name: true, phone: true, email: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.subscriptionRecord.count(),
+        ]);
+        break;
+      }
+      case 'listing_views': {
+        [records, total] = await Promise.all([
+          database.listingView.findMany({
+            select: {
+              visitCount: true,
+              lastViewedAt: true,
+              user: { select: { id: true, name: true, phone: true, email: true } },
+              listing: { select: { id: true, title: true, city: true, locality: true } },
+            },
+            orderBy: { lastViewedAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.listingView.count(),
+        ]);
+        break;
+      }
+      case 'listing_reviews': {
+        const [rows, count] = await Promise.all([
+          database.listingReview.findMany({
+            select: {
+              id: true,
+              listingId: true,
+              status: true,
+              reason: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+            skip: offset,
+          }),
+          database.listingReview.count(),
+        ]);
+        const listings = rows.length
+          ? await database.listing.findMany({
+              where: { id: { in: [...new Set(rows.map((row) => row.listingId))] } },
+              select: {
+                id: true,
+                title: true,
+                city: true,
+                locality: true,
+                owner: { select: { id: true, name: true, phone: true, email: true } },
+              },
+            })
+          : [];
+        const listingsById = new Map(listings.map((listing) => [listing.id, listing]));
+        records = rows.map((row) => ({
+          ...row,
+          listing: listingsById.get(row.listingId) || null,
+        }));
+        total = count;
+        break;
+      }
+    }
+    res.json({
+      records,
+      total,
+      offset,
+      limit,
+      nextOffset: offset + records.length < total ? offset + records.length : null,
+    });
   }),
 );
 app.patch(
