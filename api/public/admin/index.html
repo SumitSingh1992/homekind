@@ -13,10 +13,9 @@
   <main>
     <section class="intro"><p class="eyebrow">ADMINISTRATION</p><h1>Admin dashboard</h1><p>Review advertisements and browse registered users and business records.</p></section>
     <section class="connect panel">
-      <div><h2>Connect to your API</h2><p>Use the API address and private <code>ADMIN_API_KEY</code> from the hosting dashboard.</p></div>
+      <div><h2>Connect to your API</h2><p>API address: <code id="api-address"></code>. Paste the actual <code>ADMIN_API_KEY</code> value from this Render service, not the variable name.</p></div>
       <form id="connect-form">
-        <label>API address <input id="api-url" type="url" placeholder="https://your-forwarded-address" autocomplete="url"></label>
-        <label>Admin key <input id="admin-key" type="password" placeholder="ADMIN_API_KEY" autocomplete="off" required></label>
+        <label>Admin key <input id="admin-key" type="password" placeholder="Paste the key value from Render" autocomplete="off" required></label>
         <button type="submit">Connect and load data</button>
       </form>
       <p id="connection-status" class="notice" role="status">Your admin key stays in this browser tab and is not saved. All data views require the key.</p>

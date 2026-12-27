@@ -1,7 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const state = {
-    base: '',
+    base: location.origin,
     key: '',
     section: 'queue',
     records: [],
@@ -47,6 +47,11 @@
       },
     });
     const data = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      throw new Error(
+        'Admin key rejected or not configured. Copy the ADMIN_API_KEY value from this same Render service; do not enter its variable name.',
+      );
+    }
     if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
     return data;
   }
@@ -200,9 +205,8 @@
 
   $('connect-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    state.base = $('api-url').value.trim().replace(/\/+$/, '');
+    state.base = location.origin;
     state.key = $('admin-key').value.trim();
-    if (!state.base) state.base = location.origin;
     try {
       await loadListings();
       $('admin-tabs').classList.remove('hidden');
@@ -211,6 +215,7 @@
       status(error.message, 'error');
     }
   });
+  $('api-address').textContent = state.base;
 
   $('refresh-listings').addEventListener('click', () =>
     loadListings()

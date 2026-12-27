@@ -98,7 +98,7 @@ Configure the Test Mode Razorpay webhook to call `POST /api/webhooks/razorpay` f
 
 ## Admin dashboard and verification review
 
-Start the API, then open **`http://localhost:4000/admin/`** in a browser on the same computer. For a remote VS Code/Codespaces session, open the forwarded port 4000 URL and add `/admin/` (for example, `https://<forwarded-api-address>/admin/`). In the dashboard, enter the API address and the `ADMIN_API_KEY` from the API environment, then choose **Connect and load data**. Keep the key private; it stays in the current browser tab and is not saved.
+Start the API, then open **`http://localhost:4000/admin/`** in a browser on the same computer. For a remote VS Code/Codespaces session, open the forwarded port 4000 URL and add `/admin/` (for example, `https://<forwarded-api-address>/admin/`). The dashboard uses the API address from the page URL automatically. Paste the actual `ADMIN_API_KEY` value from that same API environment—not the variable name—then choose **Connect and load data**. Keep the key private; it stays in the current browser tab and is not saved.
 
 The dashboard retains the pending-advertisement approval/rejection queue and adds read-only, paginated lists for users/owners, properties, enquiries, access payments, subscriptions, listing views, and review history. Contact details are visible to anyone who has the admin key. OTP challenges and authentication secrets are never shown. Admins can approve or reject listings after checking the supplied evidence outside the dashboard. The API routes remain available for scripted use. For example:
 
