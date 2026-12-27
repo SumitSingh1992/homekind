@@ -15,7 +15,6 @@ import {
   Modal,
   Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -26,6 +25,10 @@ import {
   type ViewStyle,
   useWindowDimensions,
 } from "react-native";
+import {
+  SafeAreaProvider,
+  SafeAreaView,
+} from "react-native-safe-area-context";
 import {
   api,
   ApiEnquiry,
@@ -204,7 +207,7 @@ function amenityIcon(name: string): IconName {
   return "home-outline";
 }
 
-export default function App() {
+function AppContent() {
   const [kind, setKind] = useState<Kind>("Rent");
   const [tab, setTab] = useState<Tab>("Explore");
   const [saved, setSaved] = useState<string[]>([]);
@@ -1154,7 +1157,7 @@ export default function App() {
   };
 
   return (
-    <SafeAreaView style={s.safe}>
+    <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
       <StatusBar barStyle="dark-content" />
       <View style={s.header}>
         <View style={s.brand}>
@@ -1671,47 +1674,49 @@ export default function App() {
         )}
       </ScrollView>
 
-      <View style={s.tabBar}>
-        {(["Explore", "Saved", "List", "Inbox", "Profile"] as const).map(
-          (item) => (
-            <Pressable
-              key={item}
-              style={s.tabItem}
-              onPress={() => {
-                if (item === "List") {
-                  startListing();
-                  return;
-                }
-                if ((item === "Saved" || item === "Inbox") && !user) {
-                  openAuth();
-                  return;
-                }
-                setTab(item);
-              }}
-            >
-              <Text
-                style={[
-                  s.tabIcon,
-                  (tab === item || item === "List") && s.tabSelected,
-                ]}
+      <SafeAreaView style={s.tabBarSafe} edges={["bottom"]}>
+        <View style={s.tabBar}>
+          {(["Explore", "Saved", "List", "Inbox", "Profile"] as const).map(
+            (item) => (
+              <Pressable
+                key={item}
+                style={s.tabItem}
+                onPress={() => {
+                  if (item === "List") {
+                    startListing();
+                    return;
+                  }
+                  if ((item === "Saved" || item === "Inbox") && !user) {
+                    openAuth();
+                    return;
+                  }
+                  setTab(item);
+                }}
               >
-                {item === "Explore"
-                  ? "⌕"
-                  : item === "Saved"
-                    ? "♡"
-                    : item === "List"
-                      ? "＋"
-                      : item === "Inbox"
-                        ? "▤"
-                        : "◯"}
-              </Text>
-              <Text style={[s.tabLabel, tab === item && s.tabLabelSelected]}>
-                {item === "List" ? "List a home" : item}
-              </Text>
-            </Pressable>
-          ),
-        )}
-      </View>
+                <Text
+                  style={[
+                    s.tabIcon,
+                    (tab === item || item === "List") && s.tabSelected,
+                  ]}
+                >
+                  {item === "Explore"
+                    ? "⌕"
+                    : item === "Saved"
+                      ? "♡"
+                      : item === "List"
+                        ? "＋"
+                        : item === "Inbox"
+                          ? "▤"
+                          : "◯"}
+                </Text>
+                <Text style={[s.tabLabel, tab === item && s.tabLabelSelected]}>
+                  {item === "List" ? "List a home" : item}
+                </Text>
+              </Pressable>
+            ),
+          )}
+        </View>
+      </SafeAreaView>
 
       <Modal
         visible={!!selected}
@@ -2923,8 +2928,17 @@ export default function App() {
   );
 }
 
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <AppContent />
+    </SafeAreaProvider>
+  );
+}
+
 const s = StyleSheet.create({
   safe: { flex: 1, backgroundColor: C.paper },
+  tabBarSafe: { backgroundColor: C.white },
   scroll: { paddingBottom: 20 },
   header: {
     height: 58,

@@ -324,7 +324,7 @@ const formatListing = (listing: any, includeAdvertiser = false, detailsUnlocked 
   ...(typeof listing._count?.views === 'number' ? { viewCount: listing._count.views } : {}),
 });
 
-const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
   if (!token)
     return res.status(401).json({ error: 'Sign in with your verified phone number first.' });
@@ -340,14 +340,21 @@ const requireAuth = (req: Request, res: Response, next: NextFunction) => {
       return res.status(401).json({ error: 'Session expired. Please verify your phone again.' });
     }
     (req as AuthRequest).auth = payload as TokenUser;
-    next();
   } catch {
     return res.status(401).json({ error: 'Session expired. Please verify your phone again.' });
   }
+  const user = await db().user.findUnique({
+    where: { id: (req as AuthRequest).auth!.sub },
+    select: { isActive: true },
+  });
+  if (!user?.isActive)
+    return res.status(403).json({ error: 'This account has been deactivated. Contact support.' });
+  next();
 };
-const optionalAuth = (req: Request, res: Response, next: NextFunction) => {
+const optionalAuth = async (req: Request, res: Response, next: NextFunction) => {
   const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
   if (!token) return next();
+  let auth: TokenUser;
   try {
     const payload = jwt.verify(token, JWT_SECRET!);
     if (
@@ -358,11 +365,13 @@ const optionalAuth = (req: Request, res: Response, next: NextFunction) => {
       payload.emailVerified !== true
     )
       return next();
-    (req as AuthRequest).auth = payload as TokenUser;
-    next();
+    auth = payload as TokenUser;
   } catch {
     return next();
   }
+  const user = await db().user.findUnique({ where: { id: auth.sub }, select: { isActive: true } });
+  if (user?.isActive) (req as AuthRequest).auth = auth;
+  next();
 };
 const requireSignupToken = (req: Request, res: Response, next: NextFunction) => {
   const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
@@ -383,10 +392,11 @@ const requireSignupToken = (req: Request, res: Response, next: NextFunction) => 
       .json({ error: 'Phone verification expired. Please verify your number again.' });
   }
 };
-const requireEmailVerificationToken = (req: Request, res: Response, next: NextFunction) => {
+const requireEmailVerificationToken = async (req: Request, res: Response, next: NextFunction) => {
   const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
   if (!token)
     return res.status(401).json({ error: 'Verify your phone number before verifying your email.' });
+  let userId: string;
   try {
     const payload = jwt.verify(token, JWT_SECRET!);
     if (
@@ -396,11 +406,18 @@ const requireEmailVerificationToken = (req: Request, res: Response, next: NextFu
     ) {
       return res.status(401).json({ error: 'Email verification expired. Sign in again.' });
     }
-    (req as AuthRequest).auth = { sub: payload.sub, phone: '', role: UserRole.CUSTOMER };
-    next();
+    userId = payload.sub;
   } catch {
     return res.status(401).json({ error: 'Email verification expired. Sign in again.' });
   }
+  const user = await db().user.findUnique({
+    where: { id: userId },
+    select: { isActive: true },
+  });
+  if (!user?.isActive)
+    return res.status(403).json({ error: 'This account has been deactivated. Contact support.' });
+  (req as AuthRequest).auth = { sub: userId, phone: '', role: UserRole.CUSTOMER };
+  next();
 };
 const requireAdminKey = (req: Request, res: Response, next: NextFunction) => {
   const expected = process.env.ADMIN_API_KEY;
@@ -450,13 +467,18 @@ const verifyMsg91Code = async (phone: string, code: string) => {
   );
   return String(result.type || '').toLowerCase() === 'success';
 };
-const sendEmailCode = async (userId: string, email: string) => {
+const getEmailVerificationConfig = () => {
   const { MSG91_AUTH_KEY, MSG91_EMAIL_TEMPLATE_ID, MSG91_FROM_EMAIL } = process.env;
   if (!MSG91_AUTH_KEY || !MSG91_EMAIL_TEMPLATE_ID || !MSG91_FROM_EMAIL)
-    throw Object.assign(
-      new Error('MSG91 email verification is not configured.'),
-      { status: 503 },
-    );
+    throw Object.assign(new Error('MSG91 email verification is not configured.'), { status: 503 });
+  return {
+    authKey: MSG91_AUTH_KEY,
+    templateId: MSG91_EMAIL_TEMPLATE_ID,
+    fromEmail: MSG91_FROM_EMAIL,
+  };
+};
+const sendEmailCode = async (userId: string, email: string) => {
+  const { authKey, templateId, fromEmail } = getEmailVerificationConfig();
   const code = String(randomInt(0, 1000000)).padStart(6, '0');
   await db().emailOtpChallenge.deleteMany({ where: { userId } });
   await db().emailOtpChallenge.create({
@@ -467,16 +489,16 @@ const sendEmailCode = async (userId: string, email: string) => {
       expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     },
   });
-  const senderDomain = MSG91_FROM_EMAIL.split('@')[1];
+  const senderDomain = fromEmail.split('@')[1];
   await requestProvider(
     'https://control.msg91.com/api/v5/email/send',
     {
       method: 'POST',
-      headers: msg91Headers(),
+      headers: { authkey: authKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        template_id: MSG91_EMAIL_TEMPLATE_ID,
+        template_id: templateId,
         ...(senderDomain ? { domain: senderDomain } : {}),
-        from: { email: MSG91_FROM_EMAIL, name: 'MatchMyNest' },
+        from: { email: fromEmail, name: 'MatchMyNest' },
         recipients: [
           {
             to: [{ email, name: '' }],
@@ -697,6 +719,12 @@ app.post(
   '/api/auth/request-code',
   asyncRoute(async (req, res) => {
     const { phone } = sendCodeSchema.parse(req.body);
+    const existingUser = await db().user.findUnique({
+      where: { phone },
+      select: { isActive: true },
+    });
+    if (existingUser && !existingUser.isActive)
+      return res.status(403).json({ error: 'This account has been deactivated. Contact support.' });
     const stagingOtp = getStagingOtpSettings();
     if (stagingOtp) {
       if (!stagingOtp.phones.has(phone))
@@ -757,6 +785,8 @@ app.post(
         .status(400)
         .json({ error: 'That code is incorrect or expired. Request a new one and try again.' });
     const existingUser = await db().user.findUnique({ where: { phone: input.phone } });
+    if (existingUser && !existingUser.isActive)
+      return res.status(403).json({ error: 'This account has been deactivated. Contact support.' });
     if (!existingUser)
       return res.json({ accountExists: false, registrationToken: makeSignupToken(input.phone) });
     const user = await db().user.update({
@@ -779,6 +809,7 @@ app.post(
   requireSignupToken,
   asyncRoute(async (req, res) => {
     const input = signupSchema.parse(req.body);
+    getEmailVerificationConfig();
     const phone = (req as SignupRequest).signupPhone!;
     try {
       const user = await db().user.create({
@@ -826,6 +857,7 @@ app.post(
     if (!user) return res.status(404).json({ error: 'Account not found.' });
     if (user.emailVerifiedAt)
       return res.status(409).json({ error: 'This account already has a verified email address.' });
+    getEmailVerificationConfig();
     if (user.email !== email) {
       const existing = await db().user.findUnique({ where: { email } });
       if (existing && existing.id !== user.id)
@@ -910,6 +942,7 @@ app.get(
       req.query.kind === 'Rent' ? 'RENT' : req.query.kind === 'Sale' ? 'SALE' : undefined;
     const where: Prisma.ListingWhereInput = {
       status: 'ACTIVE',
+      owner: { isActive: true },
       ...(kind ? { kind } : {}),
       ...(typeof req.query.city === 'string'
         ? { city: { contains: req.query.city, mode: 'insensitive' } }
@@ -937,7 +970,7 @@ app.get(
   optionalAuth,
   asyncRoute(async (req, res) => {
     const listing = await db().listing.findFirst({
-      where: { id: routeParam(req, 'id'), status: 'ACTIVE' },
+      where: { id: routeParam(req, 'id'), status: 'ACTIVE', owner: { isActive: true } },
       include: { owner: true },
     });
     if (!listing) return res.status(404).json({ error: 'Listing not found.' });
@@ -1050,7 +1083,10 @@ app.get(
   requireAuth,
   asyncRoute(async (req, res) => {
     const rows = await db().savedListing.findMany({
-      where: { userId: req.auth!.sub, listing: { status: 'ACTIVE' } },
+      where: {
+        userId: req.auth!.sub,
+        listing: { status: 'ACTIVE', owner: { isActive: true } },
+      },
       include: { listing: { include: { owner: true } } },
       orderBy: { createdAt: 'desc' },
     });
@@ -1063,7 +1099,11 @@ app.put(
   requireAuth,
   asyncRoute(async (req, res) => {
     const item = await db().listing.findFirst({
-      where: { id: routeParam(req, 'listingId'), status: 'ACTIVE' },
+      where: {
+        id: routeParam(req, 'listingId'),
+        status: 'ACTIVE',
+        owner: { isActive: true },
+      },
     });
     if (!item) return res.status(404).json({ error: 'Listing not found.' });
     await db().savedListing.upsert({
@@ -1095,7 +1135,7 @@ app.post(
         .status(403)
         .json({ error: 'Verify your phone and email before contacting an advertiser.' });
     const listing = await db().listing.findFirst({
-      where: { id: routeParam(req, 'id'), status: 'ACTIVE' },
+      where: { id: routeParam(req, 'id'), status: 'ACTIVE', owner: { isActive: true } },
     });
     if (!listing) return res.status(404).json({ error: 'Listing not found.' });
     if (listing.ownerId === user.id)
@@ -1403,6 +1443,42 @@ app.get(
     res.json({ listings: rows.map((row) => formatListing(row, true, true)) });
   }),
 );
+app.post(
+  '/api/admin/users',
+  requireAdminKey,
+  asyncRoute(async (req, res) => {
+    const input = signupSchema.extend({ phone: e164 }).parse(req.body);
+    try {
+      const user = await db().user.create({
+        data: {
+          name: input.name,
+          email: input.email,
+          phone: input.phone,
+          role: input.role,
+        },
+        select: { id: true, name: true, email: true, phone: true, role: true, isActive: true },
+      });
+      res.status(201).json({ user });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
+        return res.status(409).json({ error: 'A user with that phone or email already exists.' });
+      throw error;
+    }
+  }),
+);
+app.patch(
+  '/api/admin/users/:id/active',
+  requireAdminKey,
+  asyncRoute(async (req, res) => {
+    const { isActive } = z.object({ isActive: z.boolean() }).strict().parse(req.body);
+    const user = await db().user.update({
+      where: { id: routeParam(req, 'id') },
+      data: { isActive },
+      select: { id: true, name: true, isActive: true },
+    });
+    res.json({ user });
+  }),
+);
 app.get(
   '/api/admin/records/:section',
   requireAdminKey,
@@ -1434,6 +1510,7 @@ app.get(
           id: true,
           name: true,
           role: true,
+          isActive: true,
           phone: true,
           email: true,
           phoneVerifiedAt: true,
@@ -1662,7 +1739,11 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   if (status >= 500) console.error(err);
   res.status(status).json({
     error:
-      status >= 500 ? 'Something went wrong. Check the API terminal for details.' : err.message,
+      status === 503 && err instanceof Error
+        ? err.message
+        : status >= 500
+          ? 'Something went wrong. Check the API terminal for details.'
+          : err.message,
   });
 });
 

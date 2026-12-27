@@ -97,3 +97,12 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+  - type: web
+    name: matchmynest-web-staging
+    runtime: static
+    plan: free
+    buildCommand: npm ci && npx expo export --platform web
+    staticPublishPath: ./dist
+    envVars:
+      - key: EXPO_PUBLIC_API_URL
+        value: https://matchmynest-api-staging.onrender.com

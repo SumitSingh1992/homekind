@@ -33,6 +33,21 @@
     <section id="listings-queue" class="queue"><div class="queue-heading"><div><p class="eyebrow">LISTING REVIEW</p><h2>Pending advertisements <span id="listing-count">—</span></h2></div><button id="refresh-listings" class="secondary">Refresh</button></div><div id="listings-content" class="cards"><div class="empty">Connect to your API to load pending advertisements.</div></div></section>
     <section id="records-panel" class="panel hidden">
       <div class="queue-heading"><div><p id="records-eyebrow" class="eyebrow">DATABASE</p><h2><span id="records-title"></span> <span id="records-count"></span></h2></div><button id="refresh-records" class="secondary">Refresh</button></div>
+      <section id="user-admin" class="user-admin hidden" aria-label="User management">
+        <form id="create-user-form">
+          <label>Name <input name="name" minlength="2" maxlength="80" required></label>
+          <label>Phone <input name="phone" type="tel" placeholder="+919876543210" required></label>
+          <label>Email <input name="email" type="email" maxlength="254" required></label>
+          <label>Role
+            <select name="role">
+              <option value="CUSTOMER">Customer</option>
+              <option value="OWNER">Owner</option>
+            </select>
+          </label>
+          <button type="submit">Create unverified user</button>
+        </form>
+        <p>New accounts must complete the normal phone and email verification flow before signing in.</p>
+      </section>
       <div id="records-content" class="cards"><div class="empty">Connect to your API to load records.</div></div>
       <button id="load-more-records" class="secondary hidden">Load more</button>
     </section>

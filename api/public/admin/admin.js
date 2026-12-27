@@ -84,10 +84,11 @@
     switch (section) {
       case 'users':
         title = row.name || 'Unnamed account';
-        badge = `${row.role} · ${row.phoneVerifiedAt ? 'Phone verified' : 'Phone unverified'} · ${row.emailVerifiedAt ? 'Email verified' : 'Email unverified'}`;
+        badge = `${row.role} · ${row.isActive ? 'Active' : 'Deactivated'} · ${row.phoneVerifiedAt ? 'Phone verified' : 'Phone unverified'} · ${row.emailVerifiedAt ? 'Email verified' : 'Email unverified'}`;
         rows = [
           ['Phone', row.phone],
           ['Email', row.email],
+          ['Account', row.isActive ? 'Active' : 'Deactivated'],
           ['Joined', date(row.createdAt)],
           ['Last updated', date(row.updatedAt)],
           ['Listings / enquiries', `${row._count.listings} / ${row._count.enquiries}`],
@@ -171,7 +172,10 @@
         ];
         break;
     }
-    return `<article class="card"><div><span class="pill">${safe(badge)}</span><h3>${safe(title)}</h3><div class="detail">${details(rows)}</div></div></article>`;
+    const actions = section === 'users'
+      ? `<div class="actions"><button class="${row.isActive ? 'reject' : 'approve'}" data-action="set-user-active" data-active="${!row.isActive}" data-name="${safe(title)}" data-id="${safe(row.id)}">${row.isActive ? 'Deactivate' : 'Reactivate'}</button></div>`
+      : '';
+    return `<article class="card"><div><span class="pill">${safe(badge)}</span><h3>${safe(title)}</h3><div class="detail">${details(rows)}</div></div>${actions}</article>`;
   }
 
   function renderRecords() {
@@ -230,6 +234,30 @@
   $('load-more-records').addEventListener('click', () =>
     loadRecords(state.section, true).catch((error) => status(error.message, 'error')),
   );
+  $('create-user-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('button[type="submit"]');
+    const values = Object.fromEntries(new FormData(form));
+    submit.disabled = true;
+    try {
+      await api('/api/admin/users', {
+        method: 'POST',
+        body: JSON.stringify(values),
+      });
+      form.reset();
+      status('User created. Phone and email verification are still required.', 'success');
+      try {
+        await loadRecords('users');
+      } catch (error) {
+        status(`User created, but the list could not refresh: ${error.message}`, 'error');
+      }
+    } catch (error) {
+      status(error.message, 'error');
+    } finally {
+      submit.disabled = false;
+    }
+  });
   $('admin-tabs').addEventListener('click', async (event) => {
     const button = event.target.closest('button[data-view]');
     if (!button) return;
@@ -240,8 +268,10 @@
     const isQueue = state.section === 'queue';
     $('listings-queue').classList.toggle('hidden', !isQueue);
     $('records-panel').classList.toggle('hidden', isQueue);
+    $('user-admin').classList.toggle('hidden', state.section !== 'users');
     if (!isQueue) {
-      $('records-eyebrow').textContent = 'DATABASE · READ ONLY';
+      $('records-eyebrow').textContent =
+        state.section === 'users' ? 'USER MANAGEMENT' : 'DATABASE · READ ONLY';
       try {
         await loadRecords(state.section);
       } catch (error) {
@@ -270,6 +300,19 @@
         });
         status('Advertisement rejected.', 'success');
         await loadListings();
+      } else if (button.dataset.action === 'set-user-active') {
+        const isActive = button.dataset.active === 'true';
+        const name = button.dataset.name || 'this user';
+        const prompt = isActive
+          ? `Reactivate ${name}? The user will be able to sign in again.`
+          : `Deactivate ${name}? This blocks sign-in and hides active properties, but preserves all records.`;
+        if (!window.confirm(prompt)) return;
+        await api(`/api/admin/users/${encodeURIComponent(button.dataset.id)}/active`, {
+          method: 'PATCH',
+          body: JSON.stringify({ isActive }),
+        });
+        status(`User ${isActive ? 'reactivated' : 'deactivated'}.`, 'success');
+        await loadRecords('users');
       }
     } catch (error) {
       status(error.message, 'error');

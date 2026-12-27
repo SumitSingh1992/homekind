@@ -33,6 +33,7 @@ model User {
   emailVerifiedAt  DateTime?
   name             String?
   role             UserRole             @default(CUSTOMER)
+  isActive         Boolean              @default(true)
   phoneVerifiedAt  DateTime?
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
