@@ -133,7 +133,7 @@ The APK needs a reachable API and database; it cannot use an API running on a co
 
 Set the MSG91 credentials and templates in the Render service environment so testers can complete phone and email verification. Razorpay variables are configured for Test Mode; enter test keys and a webhook secret there to test checkout. Add Cloudinary credentials if testers need to upload listing photos or videos. Keep all provider secrets in the hosting dashboard, never in the mobile app or Git.
 
-After the API deploys, check `https://<render-service>.onrender.com/api/health`. To load sample listings into the fresh test database, open the Render service shell (working directory `api`) and run `npm run db:seed`.
+The preview service runs the idempotent sample-data seed after migrations on startup, so the fresh test database includes demo listings without needing a paid Render shell.
 
 Set `EXPO_PUBLIC_API_URL` in the EAS `preview` environment to the deployed API URL, then build and share an internal Android preview:
 
