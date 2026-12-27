@@ -10,7 +10,6 @@ datasource db {
 enum UserRole {
   CUSTOMER
   OWNER
-  BROKER
   ADMIN
 }
 
@@ -33,10 +32,8 @@ model User {
   email            String?              @unique
   emailVerifiedAt  DateTime?
   name             String?
-  companyName      String?
   role             UserRole             @default(CUSTOMER)
   phoneVerifiedAt  DateTime?
-  brokerVerifiedAt DateTime?
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
   listings         Listing[]
@@ -44,6 +41,7 @@ model User {
   enquiries        Enquiry[]
   emailChallenges  EmailOtpChallenge[]
   subscriptions    SubscriptionRecord[]
+  accessPayments   AccessPayment[]
   listingViews     ListingView[]
 }
 
@@ -82,6 +80,23 @@ model SubscriptionRecord {
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
   user                   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status, currentPeriodEndsAt])
+}
+
+model AccessPayment {
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @db.Uuid
+  razorpayOrderId     String    @unique
+  razorpayPaymentId   String?   @unique
+  planCode            String
+  amount              Int
+  currency            String    @default("INR")
+  status              String
+  currentPeriodEndsAt DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, status, currentPeriodEndsAt])
 }

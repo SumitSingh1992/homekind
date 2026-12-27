@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Homekind",
+    "name": "MatchMyNest",
     "slug": "homekind-mobile",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -11,13 +11,29 @@
       "expo-video"
     ],
     "ios": {
-      "supportsTablet": true
+      "bundleIdentifier": "com.sumit.singh1312.matchmynest",
+      "supportsTablet": true,
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": [
+          "tez",
+          "phonepe",
+          "paytmmp"
+        ],
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
-      "edgeToEdgeEnabled": true
+      "edgeToEdgeEnabled": true,
+      "package": "com.sumit_singh1312.homekindmobile"
     },
     "web": {
       "bundler": "metro"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "9f6bd664-9aa4-4aaa-a109-bad8d57cdb61"
+      }
+    },
+    "owner": "sumit_singh1312"
   }
 }

@@ -80,6 +80,19 @@ app.post(
           });
         }
       }
+      const payment = event.payload?.payment?.entity;
+      if (typeof payment?.order_id === 'string') {
+        const accessPayment = await db().accessPayment.findUnique({
+          where: { razorpayOrderId: payment.order_id },
+        });
+        if (accessPayment && event.event === 'payment.captured')
+          await activateCapturedAccessPayment(accessPayment, payment);
+        if (accessPayment && event.event === 'payment.failed' && accessPayment.status !== 'paid')
+          await db().accessPayment.update({
+            where: { id: accessPayment.id },
+            data: { status: 'failed' },
+          });
+      }
       return res.json({ received: true });
     } catch (error) {
       return next(error);
@@ -129,14 +142,9 @@ const signupSchema = z
       .email()
       .max(254)
       .transform((value) => value.toLowerCase()),
-    role: z.enum(['CUSTOMER', 'OWNER', 'BROKER']),
-    companyName: z.string().trim().min(2).max(120).optional(),
+    role: z.enum(['CUSTOMER', 'OWNER']),
   })
-  .strict()
-  .refine(
-    (input) => (input.role === 'BROKER' ? !!input.companyName : input.companyName === undefined),
-    { message: 'A brokerage company name is required for broker accounts.', path: ['companyName'] },
-  );
+  .strict();
 const listingCreate = z.object({
   kind: z.enum(['RENT', 'SALE']),
   propertyType: z.string().trim().min(2).max(50),
@@ -187,10 +195,8 @@ const safeUser = (user: {
   email: string | null;
   emailVerifiedAt: Date | null;
   name: string | null;
-  companyName: string | null;
   role: UserRole;
   phoneVerifiedAt: Date | null;
-  brokerVerifiedAt: Date | null;
   createdAt: Date;
 }) => ({
   id: user.id,
@@ -198,10 +204,8 @@ const safeUser = (user: {
   email: user.email,
   emailVerifiedAt: user.emailVerifiedAt,
   name: user.name,
-  companyName: user.companyName,
   role: user.role,
   phoneVerifiedAt: user.phoneVerifiedAt,
-  brokerVerifiedAt: user.brokerVerifiedAt,
   createdAt: user.createdAt,
 });
 const formatListing = (listing: any, includeAdvertiser = false, detailsUnlocked = false) => ({
@@ -223,12 +227,7 @@ const formatListing = (listing: any, includeAdvertiser = false, detailsUnlocked 
   baths: listing.bathrooms,
   balconies: listing.balconies,
   area: `${Number(listing.areaSqft).toLocaleString('en-IN')} sq ft`,
-  tag:
-    listing.owner.role === 'BROKER'
-      ? listing.owner.brokerVerifiedAt
-        ? 'Broker verified'
-        : 'Broker review pending'
-      : 'Owner reviewed',
+  tag: 'Owner reviewed',
   updated: listing.lastConfirmedAt
     ? `Confirmed ${new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-Math.max(0, Math.floor((Date.now() - new Date(listing.lastConfirmedAt).getTime()) / 86400000)), 'day')}`
     : 'Awaiting review',
@@ -249,7 +248,6 @@ const formatListing = (listing: any, includeAdvertiser = false, detailsUnlocked 
           email: listing.owner.emailVerifiedAt ? listing.owner.email : null,
           role: listing.owner.role,
           phoneVerifiedAt: listing.owner.phoneVerifiedAt,
-          brokerVerifiedAt: listing.owner.brokerVerifiedAt,
         },
       }
     : {}),
@@ -429,7 +427,7 @@ const sendEmailCode = async (userId: string, email: string) => {
       body: JSON.stringify({
         template_id: MSG91_EMAIL_TEMPLATE_ID,
         ...(senderDomain ? { domain: senderDomain } : {}),
-        from: { email: MSG91_FROM_EMAIL, name: 'Homekind' },
+        from: { email: MSG91_FROM_EMAIL, name: 'MatchMyNest' },
         recipients: [
           {
             to: [{ email, name: '' }],
@@ -442,7 +440,7 @@ const sendEmailCode = async (userId: string, email: string) => {
   );
 };
 
-const subscriptionPlans = [
+const accessPlans = [
   {
     code: 'CUSTOMER_QUARTERLY',
     role: 'CUSTOMER',
@@ -476,31 +474,127 @@ const subscriptionPlans = [
     interval: 6,
   },
 ] as const;
-const planIdEnvironment: Record<(typeof subscriptionPlans)[number]['code'], string> = {
-  CUSTOMER_QUARTERLY: 'RAZORPAY_PLAN_CUSTOMER_QUARTERLY',
-  CUSTOMER_HALFYEARLY: 'RAZORPAY_PLAN_CUSTOMER_HALFYEARLY',
-  OWNER_QUARTERLY: 'RAZORPAY_PLAN_OWNER_QUARTERLY',
-  OWNER_HALFYEARLY: 'RAZORPAY_PLAN_OWNER_HALFYEARLY',
+type AccessPaymentRecord = {
+  id: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string | null;
+  planCode: string;
+  amount: number;
+  currency: string;
+  status: string;
+  currentPeriodEndsAt: Date | null;
 };
-const hasActiveSubscription = async (userId: string) =>
-  !!(await db().subscriptionRecord.findFirst({
-    where: {
-      userId,
-      status: 'active',
-      OR: [{ currentPeriodEndsAt: null }, { currentPeriodEndsAt: { gt: new Date() } }],
+const accessPeriodEnd = (planCode: string, startDate: Date) => {
+  const plan = accessPlans.find((candidate) => candidate.code === planCode);
+  if (!plan) throw new Error(`Unknown access plan: ${planCode}`);
+  const endDate = new Date(startDate);
+  const day = endDate.getDate();
+  endDate.setDate(1);
+  endDate.setMonth(endDate.getMonth() + plan.interval);
+  const lastDay = new Date(endDate.getFullYear(), endDate.getMonth() + 1, 0).getDate();
+  endDate.setDate(Math.min(day, lastDay));
+  return endDate;
+};
+const activateAccessPayment = async (
+  accessPayment: AccessPaymentRecord,
+  payment: Record<string, any>,
+) => {
+  if (
+    typeof payment.id !== 'string' ||
+    payment.order_id !== accessPayment.razorpayOrderId ||
+    payment.status !== 'captured' ||
+    payment.amount !== accessPayment.amount ||
+    payment.currency !== accessPayment.currency
+  )
+    throw Object.assign(new Error('Razorpay payment does not match the access order.'), {
+      status: 400,
+    });
+  if (accessPayment.status === 'paid') {
+    if (accessPayment.razorpayPaymentId !== payment.id)
+      throw Object.assign(new Error('This access order was already paid.'), { status: 409 });
+    return accessPayment;
+  }
+  const paymentDate =
+    typeof payment.created_at === 'number' ? new Date(payment.created_at * 1000) : new Date();
+  return db().accessPayment.update({
+    where: { id: accessPayment.id },
+    data: {
+      razorpayPaymentId: payment.id,
+      status: 'paid',
+      currentPeriodEndsAt: accessPeriodEnd(accessPayment.planCode, paymentDate),
     },
-    select: { id: true },
-  }));
-const razorpayRequest = async (pathName: string, method: 'GET' | 'POST', body?: unknown) => {
-  const { RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET } = process.env;
+  });
+};
+const activateCapturedAccessPayment = async (
+  accessPayment: AccessPaymentRecord,
+  payment: Record<string, any>,
+) => {
+  await activateAccessPayment(accessPayment, payment);
+};
+const hasActiveAccess = async (userId: string) => {
+  const now = new Date();
+  const [payment, legacySubscription] = await Promise.all([
+    db().accessPayment.findFirst({
+      where: { userId, status: 'paid', currentPeriodEndsAt: { gt: now } },
+      select: { id: true },
+    }),
+    db().subscriptionRecord.findFirst({
+      where: {
+        userId,
+        status: 'active',
+        OR: [{ currentPeriodEndsAt: null }, { currentPeriodEndsAt: { gt: now } }],
+      },
+      select: { id: true },
+    }),
+  ]);
+  return !!payment || !!legacySubscription;
+};
+const hasActiveOwnerListingAccess = async (userId: string) => {
+  const now = new Date();
+  const [payment, legacySubscription] = await Promise.all([
+    db().accessPayment.findFirst({
+      where: {
+        userId,
+        planCode: { startsWith: 'OWNER_' },
+        status: 'paid',
+        currentPeriodEndsAt: { gt: now },
+      },
+      select: { id: true },
+    }),
+    db().subscriptionRecord.findFirst({
+      where: {
+        userId,
+        planCode: { startsWith: 'OWNER_' },
+        status: 'active',
+        OR: [{ currentPeriodEndsAt: null }, { currentPeriodEndsAt: { gt: now } }],
+      },
+      select: { id: true },
+    }),
+  ]);
+  return !!payment || !!legacySubscription;
+};
+const razorpayCredentials = () => {
+  const { RAZORPAY_MODE, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET } = process.env;
   if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET)
     throw Object.assign(new Error('Razorpay is not configured.'), { status: 503 });
+  if (
+    (RAZORPAY_MODE !== 'test' && RAZORPAY_MODE !== 'live') ||
+    !RAZORPAY_KEY_ID.startsWith(RAZORPAY_MODE === 'test' ? 'rzp_test_' : 'rzp_live_')
+  )
+    throw Object.assign(
+      new Error('Razorpay key does not match the configured RAZORPAY_MODE.'),
+      { status: 503 },
+    );
+  return { keyId: RAZORPAY_KEY_ID, keySecret: RAZORPAY_KEY_SECRET };
+};
+const razorpayRequest = async (pathName: string, method: 'GET' | 'POST', body?: unknown) => {
+  const { keyId, keySecret } = razorpayCredentials();
   return requestProvider(
     `https://api.razorpay.com/v1/${pathName}`,
     {
       method,
       headers: {
-        Authorization: `Basic ${Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64')}`,
+        Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
         'Content-Type': 'application/json',
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
@@ -655,7 +749,6 @@ app.post(
           email: input.email,
           name: input.name,
           role: input.role,
-          companyName: input.companyName,
           phoneVerifiedAt: new Date(),
         },
       });
@@ -762,7 +855,7 @@ app.patch(
     const parsed = z
       .object({
         name: z.string().trim().min(2).max(80).optional(),
-        role: z.enum(['CUSTOMER', 'OWNER', 'BROKER']).optional(),
+        role: z.enum(['CUSTOMER', 'OWNER']).optional(),
       })
       .strict()
       .parse(req.body);
@@ -794,7 +887,7 @@ app.get(
       orderBy: { lastConfirmedAt: 'desc' },
       take: 100,
     });
-    const unlocked = req.auth ? await hasActiveSubscription(req.auth.sub) : false;
+    const unlocked = req.auth ? await hasActiveAccess(req.auth.sub) : false;
     res.json({
       listings: rows.map((row) => formatListing(row, false, unlocked)),
       count: rows.length,
@@ -812,7 +905,7 @@ app.get(
     if (!listing) return res.status(404).json({ error: 'Listing not found.' });
     const unlocked =
       req.auth?.sub === listing.ownerId ||
-      (!!req.auth && (await hasActiveSubscription(req.auth.sub)));
+      (!!req.auth && (await hasActiveAccess(req.auth.sub)));
     if (req.auth && listing.ownerId !== req.auth.sub) {
       await db().listingView.upsert({
         where: { listingId_userId: { listingId: listing.id, userId: req.auth.sub } },
@@ -843,14 +936,12 @@ app.post(
     const owner = await db().user.findUnique({ where: { id: req.auth!.sub } });
     if (!owner?.phoneVerifiedAt)
       return res.status(403).json({ error: 'Verify your phone before creating a listing.' });
-    if (!['OWNER', 'BROKER'].includes(owner.role))
+    if (owner.role !== 'OWNER')
+      return res.status(403).json({ error: 'Set your account role to Owner before listing a home.' });
+    if (!(await hasActiveOwnerListingAccess(owner.id)))
       return res
         .status(403)
-        .json({ error: 'Set your account role to owner or broker before listing a home.' });
-    if (owner.role === 'BROKER' && !owner.brokerVerifiedAt)
-      return res
-        .status(403)
-        .json({ error: 'Broker credentials must be reviewed before you can list properties.' });
+        .json({ error: 'An active Owner access pass is required before submitting a listing.' });
     const { price, securityDeposit, maintenance, ...fields } = input;
     const listing = await db().listing.create({
       data: {
@@ -925,7 +1016,7 @@ app.get(
       include: { listing: { include: { owner: true } } },
       orderBy: { createdAt: 'desc' },
     });
-    const unlocked = await hasActiveSubscription(req.auth!.sub);
+    const unlocked = await hasActiveAccess(req.auth!.sub);
     res.json({ listings: rows.map((row) => formatListing(row.listing, false, unlocked)) });
   }),
 );
@@ -971,10 +1062,10 @@ app.post(
     if (!listing) return res.status(404).json({ error: 'Listing not found.' });
     if (listing.ownerId === user.id)
       return res.status(400).json({ error: 'You cannot enquire about your own listing.' });
-    if (!(await hasActiveSubscription(user.id)))
+    if (!(await hasActiveAccess(user.id)))
       return res
         .status(403)
-        .json({ error: 'A subscription is required to contact an advertiser.' });
+        .json({ error: 'An active access pass is required to contact an advertiser.' });
     const enquiry = await db().enquiry.create({
       data: { userId: user.id, listingId: listing.id, message: input.message },
     });
@@ -990,7 +1081,7 @@ app.get(
       include: { listing: { include: { owner: true } } },
       orderBy: { createdAt: 'desc' },
     });
-    const unlocked = await hasActiveSubscription(req.auth!.sub);
+    const unlocked = await hasActiveAccess(req.auth!.sub);
     res.json({
       enquiries: rows.map((row) => ({
         ...row,
@@ -1004,7 +1095,7 @@ app.get(
   '/api/subscription/plans',
   asyncRoute(async (_req, res) => {
     res.json({
-      customer: subscriptionPlans
+      customer: accessPlans
         .filter((plan) => plan.role === 'CUSTOMER')
         .map(({ code, label, amount, period }) => ({
           code,
@@ -1013,7 +1104,7 @@ app.get(
           currency: 'INR',
           period,
         })),
-      owner: subscriptionPlans
+      owner: accessPlans
         .filter((plan) => plan.role === 'OWNER')
         .map(({ code, label, amount, period }) => ({
           code,
@@ -1026,37 +1117,44 @@ app.get(
   }),
 );
 app.get(
-  '/api/me/subscription',
+  '/api/me/access',
   requireAuth,
+  rateLimit({ windowMs: 60 * 1000, limit: 10 }),
   asyncRoute(async (req, res) => {
     const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
     if (!user?.emailVerifiedAt)
-      return res.status(403).json({ error: 'Verify your email before managing a subscription.' });
-    let subscription = await db().subscriptionRecord.findFirst({
+      return res.status(403).json({ error: 'Verify your email before managing listing access.' });
+    let payment = await db().accessPayment.findFirst({
       where: { userId: user.id },
       orderBy: { createdAt: 'desc' },
     });
-    if (subscription && ['created', 'pending', 'authenticated'].includes(subscription.status)) {
+    const hasRoleAccess =
+      user.role === 'OWNER'
+        ? await hasActiveOwnerListingAccess(user.id)
+        : await hasActiveAccess(user.id);
+    if (payment?.status === 'pending' && !hasRoleAccess) {
       const current = await razorpayRequest(
-        `subscriptions/${encodeURIComponent(subscription.razorpaySubscriptionId)}`,
+        `orders/${encodeURIComponent(payment.razorpayOrderId)}/payments`,
         'GET',
       );
-      if (typeof current.status === 'string') {
-        subscription = await db().subscriptionRecord.update({
-          where: { id: subscription.id },
-          data: {
-            status: current.status,
-            ...(typeof current.current_end === 'number'
-              ? { currentPeriodEndsAt: new Date(current.current_end * 1000) }
-              : {}),
-          },
+      const capturedPayment = Array.isArray(current.items)
+        ? current.items.find((item: Record<string, any>) => item.status === 'captured')
+        : null;
+      if (capturedPayment) {
+        await activateAccessPayment(payment, capturedPayment);
+        payment = await db().accessPayment.findUnique({
+          where: { id: payment.id },
         });
       }
     }
-    const active = await hasActiveSubscription(user.id);
+    const active = await hasActiveAccess(user.id);
     const role = user.role === 'CUSTOMER' ? 'CUSTOMER' : 'OWNER';
-    const plans = subscriptionPlans
+    const ownerListingActive =
+      user.role === 'OWNER' ? await hasActiveOwnerListingAccess(user.id) : false;
+    const roleAccessActive = role === 'OWNER' ? ownerListingActive : active;
+    const plans = accessPlans
       .filter((plan) => plan.role === role)
+      .filter(() => !roleAccessActive)
       .map(({ code, label, amount, period }) => ({
         code,
         label,
@@ -1064,22 +1162,41 @@ app.get(
         currency: 'INR',
         period,
       }));
+    const legacySubscription = await db().subscriptionRecord.findFirst({
+      where: {
+        userId: user.id,
+        status: 'active',
+        OR: [{ currentPeriodEndsAt: null }, { currentPeriodEndsAt: { gt: new Date() } }],
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const currentPayment =
+      payment?.status === 'paid' &&
+      payment.currentPeriodEndsAt &&
+      payment.currentPeriodEndsAt > new Date()
+        ? payment
+        : null;
+    const currentAccess = currentPayment || legacySubscription || payment;
     res.json({
       active,
+      ownerListingActive,
       plans,
-      subscription: subscription
+      access: currentAccess
         ? {
-            status: subscription.status,
-            planCode: subscription.planCode,
-            cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
-            currentPeriodEndsAt: subscription.currentPeriodEndsAt,
+            billingType: currentPayment || (!legacySubscription && payment) ? 'one_time' : 'legacy_subscription',
+            status: currentAccess.status,
+            planCode: currentAccess.planCode,
+            currentPeriodEndsAt: currentAccess.currentPeriodEndsAt,
+            ...('cancelAtPeriodEnd' in currentAccess
+              ? { cancelAtPeriodEnd: currentAccess.cancelAtPeriodEnd }
+              : {}),
           }
         : null,
     });
   }),
 );
 app.post(
-  '/api/me/subscription',
+  '/api/me/access/orders',
   requireAuth,
   rateLimit({ windowMs: 15 * 60 * 1000, limit: 5 }),
   asyncRoute(async (req, res) => {
@@ -1096,90 +1213,99 @@ app.post(
       .parse(req.body);
     const user = await db().user.findUnique({ where: { id: req.auth!.sub } });
     if (!user?.emailVerifiedAt)
-      return res.status(403).json({ error: 'Verify your email before subscribing.' });
-    if (await hasActiveSubscription(user.id))
-      return res.status(409).json({ error: 'Your account already has an active subscription.' });
+      return res.status(403).json({ error: 'Verify your email before purchasing access.' });
+    const hasRoleAccess =
+      user.role === 'OWNER'
+        ? await hasActiveOwnerListingAccess(user.id)
+        : await hasActiveAccess(user.id);
+    if (hasRoleAccess)
+      return res.status(409).json({ error: 'Your account already has active listing access.' });
     const expectedRole = user.role === 'CUSTOMER' ? 'CUSTOMER' : 'OWNER';
-    const plan = subscriptionPlans.find(
+    const plan = accessPlans.find(
       (item) => item.code === planCode && item.role === expectedRole,
     );
     if (!plan)
-      return res.status(400).json({ error: 'That plan is not available for your account role.' });
-    const pending = await db().subscriptionRecord.findFirst({
-      where: {
-        userId: user.id,
-        status: { in: ['created', 'pending', 'authenticated'] },
-      },
-      orderBy: { createdAt: 'desc' },
+      return res.status(400).json({ error: 'That access plan is not available for your account role.' });
+    const order = await razorpayRequest('orders', 'POST', {
+      amount: plan.amount,
+      currency: 'INR',
+      receipt: `mm_${crypto.randomUUID()}`,
+      notes: { matchmynest_user_id: user.id, access_plan_code: plan.code },
     });
-    if (pending) {
-      const current = await razorpayRequest(
-        `subscriptions/${encodeURIComponent(pending.razorpaySubscriptionId)}`,
-        'GET',
-      );
-      if (current.status === 'active') {
-        await db().subscriptionRecord.update({
-          where: { id: pending.id },
-          data: {
-            status: 'active',
-            ...(typeof current.current_end === 'number'
-              ? { currentPeriodEndsAt: new Date(current.current_end * 1000) }
-              : {}),
-          },
-        });
-        return res.status(409).json({ error: 'Your subscription is active. Refresh your access.' });
-      }
-      if (pending.planCode !== plan.code)
-        return res.status(409).json({
-          error:
-            'Finish or wait for your existing subscription checkout before choosing another plan.',
-        });
-      if (typeof current.short_url === 'string')
-        return res.json({ checkoutUrl: current.short_url });
-      await db().subscriptionRecord.update({
-        where: { id: pending.id },
-        data: { status: String(current.status || 'pending') },
-      });
-    }
-    const environmentName = planIdEnvironment[plan.code];
-    const planId = process.env[environmentName];
-    if (!planId)
-      return res
-        .status(503)
-        .json({ error: `Configure ${environmentName} with the matching Razorpay plan ID.` });
-    const configuredPlan = await razorpayRequest(`plans/${encodeURIComponent(planId)}`, 'GET');
     if (
-      configuredPlan.item?.amount !== plan.amount ||
-      configuredPlan.item?.currency !== 'INR' ||
-      configuredPlan.period !== 'monthly' ||
-      configuredPlan.interval !== plan.interval
+      typeof order.id !== 'string' ||
+      order.amount !== plan.amount ||
+      order.currency !== 'INR' ||
+      order.status !== 'created'
     )
-      return res.status(503).json({
-        error: `${environmentName} does not match the advertised price and billing interval.`,
-      });
-    const created = await razorpayRequest('subscriptions', 'POST', {
-      plan_id: planId,
-      total_count: 100,
-      quantity: 1,
-      customer_notify: 1,
-      notes: { homekind_user_id: user.id, homekind_plan_code: plan.code },
-    });
-    if (typeof created.id !== 'string' || typeof created.short_url !== 'string')
-      throw Object.assign(new Error('Razorpay did not return a subscription checkout URL.'), {
+      throw Object.assign(new Error('Razorpay did not return the expected payment order.'), {
         status: 502,
       });
-    await db().subscriptionRecord.create({
+    await db().accessPayment.create({
       data: {
         userId: user.id,
-        razorpaySubscriptionId: created.id,
+        razorpayOrderId: order.id,
         planCode: plan.code,
-        status: String(created.status || 'pending'),
-        ...(typeof created.current_end === 'number'
-          ? { currentPeriodEndsAt: new Date(created.current_end * 1000) }
-          : {}),
+        amount: plan.amount,
+        currency: 'INR',
+        status: 'pending',
       },
     });
-    res.status(201).json({ checkoutUrl: created.short_url });
+    const { keyId } = razorpayCredentials();
+    res.status(201).json({
+      orderId: order.id,
+      keyId,
+      amount: plan.amount,
+      currency: 'INR',
+      name: 'MatchMyNest',
+      description: `${plan.label} listing access`,
+      prefill: {
+        name: user.name || undefined,
+        email: user.email || undefined,
+        contact: user.phone,
+      },
+    });
+  }),
+);
+app.post(
+  '/api/me/access/verify',
+  requireAuth,
+  rateLimit({ windowMs: 15 * 60 * 1000, limit: 10 }),
+  asyncRoute(async (req, res) => {
+    const input = z
+      .object({
+        razorpay_order_id: z.string().min(1).max(64),
+        razorpay_payment_id: z.string().min(1).max(64),
+        razorpay_signature: z.string().min(1).max(256),
+      })
+      .strict()
+      .parse(req.body);
+    const accessPayment = await db().accessPayment.findFirst({
+      where: { razorpayOrderId: input.razorpay_order_id, userId: req.auth!.sub },
+    });
+    if (!accessPayment) return res.status(404).json({ error: 'Payment order not found.' });
+    const { keySecret } = razorpayCredentials();
+    const expectedSignature = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${input.razorpay_order_id}|${input.razorpay_payment_id}`)
+      .digest();
+    const suppliedSignature = Buffer.from(input.razorpay_signature, 'hex');
+    if (
+      suppliedSignature.length !== expectedSignature.length ||
+      !crypto.timingSafeEqual(expectedSignature, suppliedSignature)
+    )
+      return res.status(400).json({ error: 'Razorpay payment signature is invalid.' });
+    const payment = await razorpayRequest(
+      `payments/${encodeURIComponent(input.razorpay_payment_id)}`,
+      'GET',
+    );
+    if (payment.order_id !== input.razorpay_order_id || payment.status !== 'captured')
+      return res.status(409).json({ error: 'Payment has not been captured yet.' });
+    const updated = await activateAccessPayment(accessPayment, payment);
+    res.json({
+      active: await hasActiveAccess(req.auth!.sub),
+      currentPeriodEndsAt: updated.currentPeriodEndsAt,
+    });
   }),
 );
 app.post(
@@ -1220,7 +1346,6 @@ app.post(
     });
   }),
 );
-
 app.get(
   '/api/admin/listings',
   requireAdminKey,
@@ -1239,26 +1364,6 @@ app.get(
     res.json({ listings: rows.map((row) => formatListing(row, true, true)) });
   }),
 );
-app.get(
-  '/api/admin/brokers/pending',
-  requireAdminKey,
-  asyncRoute(async (_req, res) => {
-    const users = await db().user.findMany({
-      where: { role: 'BROKER', brokerVerifiedAt: null },
-      select: {
-        id: true,
-        name: true,
-        companyName: true,
-        phone: true,
-        phoneVerifiedAt: true,
-        createdAt: true,
-      },
-      orderBy: { createdAt: 'asc' },
-      take: 100,
-    });
-    res.json({ users });
-  }),
-);
 app.patch(
   '/api/admin/listings/:id/review',
   requireAdminKey,
@@ -1266,17 +1371,6 @@ app.patch(
     const input = z
       .object({ status: z.enum(['ACTIVE', 'REJECTED']), reason: z.string().max(500).optional() })
       .parse(req.body);
-    if (input.status === 'ACTIVE') {
-      const reviewTarget = await db().listing.findUnique({
-        where: { id: routeParam(req, 'id') },
-        include: { owner: true },
-      });
-      if (!reviewTarget) return res.status(404).json({ error: 'Listing not found.' });
-      if (reviewTarget.owner.role === 'BROKER' && !reviewTarget.owner.brokerVerifiedAt)
-        return res
-          .status(409)
-          .json({ error: 'Verify broker credentials before approving this listing.' });
-    }
     const listing = await db().$transaction(async (tx) => {
       const updated = await tx.listing.update({
         where: { id: routeParam(req, 'id') },
@@ -1296,23 +1390,6 @@ app.patch(
       return updated;
     });
     res.json({ listing: formatListing(listing, false, true) });
-  }),
-);
-app.patch(
-  '/api/admin/users/:id/verify-broker',
-  requireAdminKey,
-  asyncRoute(async (req, res) => {
-    const target = await db().user.findUnique({ where: { id: routeParam(req, 'id') } });
-    if (!target) return res.status(404).json({ error: 'User not found.' });
-    if (target.role !== 'BROKER')
-      return res
-        .status(400)
-        .json({ error: 'Only broker accounts can be marked as broker verified.' });
-    const user = await db().user.update({
-      where: { id: routeParam(req, 'id') },
-      data: { brokerVerifiedAt: new Date() },
-    });
-    res.json({ user: safeUser(user) });
   }),
 );
 
@@ -1339,5 +1416,5 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 
 if (!JWT_SECRET || JWT_SECRET.length < 32)
   throw new Error('Set JWT_SECRET to a random string with at least 32 characters.');
-if (!DATABASE_URL) throw new Error('Set DATABASE_URL before starting Homekind API.');
-app.listen(PORT, '0.0.0.0', () => console.log(`Homekind API listening on 0.0.0.0:${PORT}`));
+if (!DATABASE_URL) throw new Error('Set DATABASE_URL before starting MatchMyNest API.');
+app.listen(PORT, '0.0.0.0', () => console.log(`MatchMyNest API listening on 0.0.0.0:${PORT}`));

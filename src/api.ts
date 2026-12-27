@@ -7,10 +7,8 @@ export type AppUser = {
   email: string | null;
   emailVerifiedAt: string | null;
   name: string | null;
-  companyName: string | null;
-  role: 'CUSTOMER' | 'OWNER' | 'BROKER' | 'ADMIN';
+  role: 'CUSTOMER' | 'OWNER' | 'ADMIN';
   phoneVerifiedAt: string | null;
-  brokerVerifiedAt: string | null;
 };
 export type ApiListing = {
   id: string;
@@ -77,22 +75,42 @@ export type SignupResult = {
   emailVerificationToken: string;
   email: string;
 };
-export type SubscriptionPlan = {
+export type AccessPlan = {
   code: 'CUSTOMER_QUARTERLY' | 'CUSTOMER_HALFYEARLY' | 'OWNER_QUARTERLY' | 'OWNER_HALFYEARLY';
   label: string;
   amount: number;
   currency: 'INR';
   period: 'quarter' | 'half-year';
 };
-export type SubscriptionStatus = {
+export type AccessStatus = {
   active: boolean;
-  plans: SubscriptionPlan[];
-  subscription: {
+  ownerListingActive: boolean;
+  plans: AccessPlan[];
+  access: {
+    billingType: 'one_time' | 'legacy_subscription';
     status: string;
-    planCode: SubscriptionPlan['code'];
-    cancelAtPeriodEnd: boolean;
+    planCode: AccessPlan['code'];
     currentPeriodEndsAt: string | null;
+    cancelAtPeriodEnd?: boolean;
   } | null;
+};
+export type RazorpayOrder = {
+  orderId: string;
+  keyId: string;
+  amount: number;
+  currency: 'INR';
+  name: string;
+  description: string;
+  prefill: {
+    name?: string;
+    email?: string;
+    contact?: string;
+  };
+};
+export type RazorpayPaymentResult = {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
 };
 export type CloudinaryUploadSignature = {
   cloudName: string;
@@ -158,8 +176,7 @@ export const api = {
     body: {
       name: string;
       email: string;
-      role: 'CUSTOMER' | 'OWNER' | 'BROKER';
-      companyName?: string;
+      role: 'CUSTOMER' | 'OWNER';
     },
   ) =>
     request<SignupResult>('/api/auth/signup', {
@@ -266,17 +283,22 @@ export const api = {
   enquiry: (id: string, message: string) =>
     request(`/api/listings/${id}/enquiries`, { method: 'POST', body: JSON.stringify({ message }) }),
   enquiries: () => request<{ enquiries: ApiEnquiry[] }>('/api/me/enquiries'),
-  subscription: () => request<SubscriptionStatus>('/api/me/subscription'),
-  startSubscription: (planCode: SubscriptionPlan['code']) =>
-    request<{ checkoutUrl: string }>('/api/me/subscription', {
+  access: () => request<AccessStatus>('/api/me/access'),
+  createAccessOrder: (planCode: AccessPlan['code']) =>
+    request<RazorpayOrder>('/api/me/access/orders', {
       method: 'POST',
       body: JSON.stringify({ planCode }),
     }),
-  cancelSubscription: () =>
+  verifyAccessPayment: (payment: RazorpayPaymentResult) =>
+    request<{ active: boolean; currentPeriodEndsAt: string }>('/api/me/access/verify', {
+      method: 'POST',
+      body: JSON.stringify(payment),
+    }),
+  cancelLegacySubscription: () =>
     request<{
       subscription: {
         status: string;
-        planCode: SubscriptionPlan['code'];
+        planCode: AccessPlan['code'];
         cancelAtPeriodEnd: boolean;
         currentPeriodEndsAt: string | null;
       };

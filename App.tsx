@@ -31,10 +31,11 @@ import {
   ApiEnquiry,
   ApiListing,
   AppUser,
+  AccessPlan,
+  AccessStatus,
   setToken,
-  SubscriptionPlan,
-  SubscriptionStatus,
 } from "./src/api";
+import { openRazorpayCheckout } from "./src/razorpayCheckout";
 
 type Kind = "Rent" | "Sale";
 type Tab = "Explore" | "Saved" | "Inbox" | "Profile";
@@ -211,8 +212,7 @@ export default function App() {
   const [myListings, setMyListings] = useState<Listing[]>([]);
   const [enquiries, setEnquiries] = useState<ApiEnquiry[]>([]);
   const [user, setUser] = useState<AppUser | null>(null);
-  const [subscriptionInfo, setSubscriptionInfo] =
-    useState<SubscriptionStatus | null>(null);
+  const [accessInfo, setAccessInfo] = useState<AccessStatus | null>(null);
   const [query, setQuery] = useState("Bengaluru");
   const [selected, setSelected] = useState<Listing | null>(null);
   const [formOpen, setFormOpen] = useState(false);
@@ -226,12 +226,11 @@ export default function App() {
   const [emailOtp, setEmailOtp] = useState("");
   const [emailCodeSent, setEmailCodeSent] = useState(false);
   const [fullName, setFullName] = useState("");
-  const [companyName, setCompanyName] = useState("");
   const [signupToken, setSignupToken] = useState<string | null>(null);
   const [emailVerificationToken, setEmailVerificationToken] = useState<
     string | null
   >(null);
-  const [role, setRole] = useState<"CUSTOMER" | "OWNER" | "BROKER">("CUSTOMER");
+  const [role, setRole] = useState<"CUSTOMER" | "OWNER">("CUSTOMER");
   const [searchCity, setSearchCity] = useState("Bengaluru");
   const [listingDraft, setListingDraft] = useState<ListingDraft>(() =>
     createListingDraft(),
@@ -240,7 +239,6 @@ export default function App() {
   const [listingVideos, setListingVideos] = useState<string[]>([]);
   const [uploadingImages, setUploadingImages] = useState(false);
   const [uploadingVideos, setUploadingVideos] = useState(false);
-  const [listingRole, setListingRole] = useState<"OWNER" | "BROKER">("OWNER");
   const [listingEditId, setListingEditId] = useState<string | null>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [selectedMediaIndex, setSelectedMediaIndex] = useState(0);
@@ -251,6 +249,10 @@ export default function App() {
   const [filter, setFilter] = useState("All homes");
   const [listingStep, setListingStep] = useState(1);
   const { width: windowWidth } = useWindowDimensions();
+  const currentRoleAccessActive =
+    user?.role === "OWNER"
+      ? accessInfo?.ownerListingActive
+      : accessInfo?.active;
   const detailImageWidth = Math.max(0, windowWidth - 36);
   const filtered = useMemo(
     () =>
@@ -492,10 +494,10 @@ export default function App() {
       );
     }
   };
-  const loadSubscription = async () => {
+  const loadAccess = async () => {
     if (!user) return null;
-    const result = await api.subscription();
-    setSubscriptionInfo(result);
+    const result = await api.access();
+    setAccessInfo(result);
     return result;
   };
   const openListing = async (home: Listing) => {
@@ -558,7 +560,7 @@ export default function App() {
           setLoadError(
             error instanceof Error
               ? error.message
-              : "Could not connect to Homekind API.",
+              : "Could not connect to MatchMyNest API.",
           );
         }
       }
@@ -572,15 +574,15 @@ export default function App() {
   }, [tab, user]);
   useEffect(() => {
     if (user) {
-      loadSubscription().catch((error) =>
+      loadAccess().catch((error) =>
         notify(
           error instanceof Error
             ? error.message
-            : "Could not load subscription status.",
+            : "Could not load listing access.",
         ),
       );
     } else {
-      setSubscriptionInfo(null);
+      setAccessInfo(null);
     }
   }, [user]);
   useEffect(() => {
@@ -619,7 +621,7 @@ export default function App() {
       );
     }
   };
-  const notify = (message: string) => Alert.alert("Homekind", message);
+  const notify = (message: string) => Alert.alert("MatchMyNest", message);
   const openAuth = () => {
     setAuthStep("phone");
     setOtp("");
@@ -627,7 +629,6 @@ export default function App() {
     setEmail("");
     setEmailCodeSent(false);
     setFullName("");
-    setCompanyName("");
     setSignupToken(null);
     setEmailVerificationToken(null);
     setRole("CUSTOMER");
@@ -658,18 +659,43 @@ export default function App() {
     setEmailOtp("");
     setEmailCodeSent(false);
   };
-  const startListing = () => {
+  const startListing = async () => {
     if (!user) {
       openAuth();
       return;
     }
-    setListingEditId(null);
-    setListingDraft(createListingDraft(searchCity || "Bengaluru"));
-    setListingImages([]);
-    setListingVideos([]);
-    setListingRole(user.role === "BROKER" ? "BROKER" : "OWNER");
-    setListingStep(1);
-    setFormOpen(true);
+    if (user.role !== "OWNER" && user.role !== "CUSTOMER") {
+      notify("Only Customer and Owner accounts can create listings.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (user.role !== "OWNER") {
+        const result = await api.updateMe({ role: "OWNER" });
+        setUser(result.user);
+      }
+      const access = await api.access();
+      setAccessInfo(access);
+      if (!access.ownerListingActive) {
+        setTab("Profile");
+        notify(
+          "An active Owner access pass is required before you can submit a listing. Choose a plan in Profile.",
+        );
+        return;
+      }
+      setListingEditId(null);
+      setListingDraft(createListingDraft(searchCity || "Bengaluru"));
+      setListingImages([]);
+      setListingVideos([]);
+      setListingStep(1);
+      setFormOpen(true);
+    } catch (error) {
+      notify(
+        error instanceof Error ? error.message : "Could not check Owner listing access.",
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   const sendCode = async () => {
@@ -751,7 +777,6 @@ export default function App() {
         name: fullName.trim(),
         email: email.trim(),
         role,
-        ...(role === "BROKER" ? { companyName: companyName.trim() } : {}),
       });
       setEmailVerificationToken(result.emailVerificationToken);
       setEmail(result.email);
@@ -809,17 +834,22 @@ export default function App() {
       setBusy(false);
     }
   };
-  const startSubscription = async (planCode: SubscriptionPlan["code"]) => {
+  const startAccessPurchase = async (planCode: AccessPlan["code"]) => {
     if (!user) {
       openAuth();
       return;
     }
     setSubscriptionBusy(true);
     try {
-      const result = await api.startSubscription(planCode);
-      await Linking.openURL(result.checkoutUrl);
-      await loadSubscription();
-      notify("Complete payment in Razorpay, then refresh your subscription status.");
+      const order = await api.createAccessOrder(planCode);
+      const payment = await openRazorpayCheckout(order);
+      await api.verifyAccessPayment(payment);
+      const result = await loadAccess();
+      if (result?.active && selected) {
+        const listingResult = await api.listing(selected.id);
+        setSelected(listingResult.listing);
+      }
+      notify("Payment verified. Your listing access is active.");
     } catch (error) {
       notify(
         error instanceof Error ? error.message : "Could not start checkout.",
@@ -828,30 +858,30 @@ export default function App() {
       setSubscriptionBusy(false);
     }
   };
-  const refreshSubscription = async () => {
+  const refreshAccess = async () => {
     setSubscriptionBusy(true);
     try {
-      const result = await loadSubscription();
+      const result = await loadAccess();
       if (result?.active && selected) {
         const listingResult = await api.listing(selected.id);
         setSelected(listingResult.listing);
       }
       notify(
         result?.active
-          ? "Your subscription is active. Full listing details are unlocked."
-          : "No active subscription was found yet. Complete checkout or try again shortly.",
+          ? "Your listing access is active. Full listing details are unlocked."
+          : "No active listing access was found yet. Complete payment or try again shortly.",
       );
     } catch (error) {
       notify(
         error instanceof Error
           ? error.message
-          : "Could not refresh subscription status.",
+          : "Could not refresh listing access.",
       );
     } finally {
       setSubscriptionBusy(false);
     }
   };
-  const cancelSubscription = () => {
+  const cancelLegacySubscription = () => {
     Alert.alert(
       "Cancel renewal?",
       "Your full listing access will remain available until the end of the current billing period.",
@@ -863,11 +893,19 @@ export default function App() {
           onPress: async () => {
             setSubscriptionBusy(true);
             try {
-              const result = await api.cancelSubscription();
-              setSubscriptionInfo((current) =>
-                current ? { ...current, subscription: result.subscription } : current,
+              const result = await api.cancelLegacySubscription();
+              setAccessInfo((current) =>
+                current
+                  ? {
+                      ...current,
+                      access: {
+                        billingType: "legacy_subscription",
+                        ...result.subscription,
+                      },
+                    }
+                  : current,
               );
-              notify("Your subscription will not renew after this billing period.");
+              notify("Your legacy subscription will not renew after this billing period.");
             } catch (error) {
               notify(
                 error instanceof Error
@@ -884,7 +922,7 @@ export default function App() {
   };
   const signOut = async () => {
     setUser(null);
-    setSubscriptionInfo(null);
+    setAccessInfo(null);
     setToken(null);
     setSaved([]);
     setMyListings([]);
@@ -929,10 +967,6 @@ export default function App() {
       if (listingEditId) {
         await api.updateListing(listingEditId, input);
       } else {
-        if (user && user.role !== listingRole) {
-          const profile = await api.updateMe({ role: listingRole });
-          setUser(profile.user);
-        }
         await api.createListing(input);
       }
       setFormOpen(false);
@@ -984,7 +1018,6 @@ export default function App() {
     });
     setListingImages(home.imageUrls);
     setListingVideos(home.videoUrls || []);
-    setListingRole(user?.role === "BROKER" ? "BROKER" : "OWNER");
     setListingStep(1);
     setFormOpen(true);
   };
@@ -1126,9 +1159,9 @@ export default function App() {
       <View style={s.header}>
         <View style={s.brand}>
           <View style={s.brandMark}>
-            <Text style={s.brandMarkText}>h</Text>
+            <Text style={s.brandMarkText}>M</Text>
           </View>
-          <Text style={s.brandText}>homekind</Text>
+          <Text style={s.brandText}>MatchMyNest</Text>
         </View>
         <Pressable
           style={s.city}
@@ -1296,7 +1329,7 @@ export default function App() {
                           />
                         ) : (
                           <View style={[s.cardImage, s.imagePlaceholder]}>
-                            <Text style={s.imagePlaceholderText}>Homekind</Text>
+                            <Text style={s.imagePlaceholderText}>MatchMyNest</Text>
                           </View>
                         )}
                         <View style={s.verified}>
@@ -1412,11 +1445,11 @@ export default function App() {
           </View>
         ) : (
           <View style={s.profileScreen}>
-            <Text style={s.sectionEyebrow}>YOUR HOMEKIND ACCOUNT</Text>
+            <Text style={s.sectionEyebrow}>YOUR MATCHMYNEST ACCOUNT</Text>
             <Text style={s.sectionTitle}>
               {user
                 ? `Welcome${user.name ? `, ${user.name}` : ""}`
-                : "Welcome to Homekind"}
+                : "Welcome to MatchMyNest"}
             </Text>
             <Text style={s.profileCopy}>
               {user
@@ -1442,85 +1475,97 @@ export default function App() {
                   </Text>
                 </View>
                 <View style={s.subscriptionCard}>
-                  <Text style={s.verificationTitle}>Listing access subscription</Text>
-                  <Text style={s.verificationText}>
-                    {subscriptionInfo?.active
-                      ? `${subscriptionInfo.subscription?.cancelAtPeriodEnd ? "Scheduled to end" : "Active"}${subscriptionInfo.subscription?.currentPeriodEndsAt ? ` ${subscriptionInfo.subscription.cancelAtPeriodEnd ? "on" : "until"} ${new Date(subscriptionInfo.subscription.currentPeriodEndsAt).toLocaleDateString()}` : ""}. Full details and owner contact are unlocked.`
-                      : subscriptionInfo?.subscription
-                        ? `Payment status: ${subscriptionInfo.subscription.status}. Complete checkout or refresh below.`
-                        : "Choose a quarterly or half-year plan to unlock complete listings and owner contact options."}
+                  <Text style={s.verificationTitle}>
+                    {user.role === "OWNER"
+                      ? "Owner listing access"
+                      : "Listing access pass"}
                   </Text>
-                  {subscriptionInfo?.active ? (
+                  <Text style={s.verificationText}>
+                    {user.role === "OWNER"
+                      ? accessInfo?.ownerListingActive
+                        ? "Active. You can submit property listings."
+                        : accessInfo?.access && accessInfo.access.status !== "paid"
+                          ? `Payment status: ${accessInfo.access.status}. Complete or refresh your Owner access payment below.`
+                          : accessInfo?.active
+                            ? "Your current pass unlocks browsing, but an Owner access pass is required to submit property listings."
+                            : "An active Owner access pass is required before you can submit property listings."
+                      : accessInfo?.active
+                        ? `Active${accessInfo.access?.currentPeriodEndsAt ? ` until ${new Date(accessInfo.access.currentPeriodEndsAt).toLocaleDateString()}` : ""}. Full details and owner contact are unlocked.`
+                        : accessInfo?.access
+                          ? accessInfo.access.status === "paid"
+                            ? "Your previous access pass has expired. Buy another pass to unlock full listings and owner contact."
+                            : `Payment status: ${accessInfo.access.status}. Try another access pass or refresh below.`
+                          : "Buy a quarterly or half-year access pass to unlock complete listings and owner contact options."}
+                  </Text>
+                  {currentRoleAccessActive ? (
                     <>
                       <Pressable
                         style={s.subscriptionRefresh}
                         disabled={subscriptionBusy}
-                        onPress={refreshSubscription}
+                        onPress={refreshAccess}
                       >
                         <Text style={s.manageAction}>
-                          {subscriptionBusy ? "Checking…" : "Refresh subscription"}
+                          {subscriptionBusy ? "Checking…" : "Refresh access"}
                         </Text>
                       </Pressable>
-                      {!subscriptionInfo.subscription?.cancelAtPeriodEnd && (
+                      {accessInfo?.access?.billingType === "legacy_subscription" &&
+                        !accessInfo?.access?.cancelAtPeriodEnd && (
                         <Pressable
                           style={s.subscriptionRefresh}
                           disabled={subscriptionBusy}
-                          onPress={cancelSubscription}
+                          onPress={cancelLegacySubscription}
                         >
                           <Text style={s.manageAction}>Cancel renewal</Text>
                         </Pressable>
                       )}
                     </>
-                  ) : subscriptionInfo?.plans.map((plan) => (
+                  ) : accessInfo?.plans.map((plan) => (
                     <Pressable
                       key={plan.code}
                       disabled={subscriptionBusy}
                       style={s.subscriptionPlanButton}
-                      onPress={() => startSubscription(plan.code)}
+                      onPress={() => startAccessPurchase(plan.code)}
                     >
                       <Text style={s.detailPlanTitle}>
                         {plan.label} · ₹{plan.amount}
                       </Text>
                       <Text style={s.detailPlanAction}>
-                        {subscriptionBusy ? "Opening…" : "Subscribe"}
+                        {subscriptionBusy ? "Opening…" : "Buy access"}
                       </Text>
                     </Pressable>
                   ))}
-                  {!subscriptionInfo && (
+                  {!accessInfo && (
                     <Pressable
                       style={s.subscriptionRefresh}
                       disabled={subscriptionBusy}
                       onPress={() =>
-                        loadSubscription().catch((error) =>
+                        loadAccess().catch((error) =>
                           notify(
                             error instanceof Error
                               ? error.message
-                              : "Could not load subscription options.",
+                              : "Could not load access options.",
                           ),
                         )
                       }
                     >
-                      <Text style={s.manageAction}>Load subscription options</Text>
+                      <Text style={s.manageAction}>Load access options</Text>
                     </Pressable>
                   )}
-                  {subscriptionInfo?.subscription && !subscriptionInfo.active && (
+                  {accessInfo?.access &&
+                    accessInfo.access.status !== "paid" &&
+                    !currentRoleAccessActive && (
                     <Pressable
                       style={s.subscriptionRefresh}
                       disabled={subscriptionBusy}
-                      onPress={refreshSubscription}
+                      onPress={refreshAccess}
                     >
                       <Text style={s.manageAction}>I’ve completed payment · refresh</Text>
                     </Pressable>
                   )}
                 </View>
-                {user.role === "BROKER" && user.companyName && (
-                  <Text style={s.manageMeta}>
-                    Brokerage: {user.companyName}
-                  </Text>
-                )}
                 <Text style={s.fieldLabel}>Account role</Text>
                 <View style={s.roleRow}>
-                  {(["CUSTOMER", "OWNER", "BROKER"] as const).map((value) => (
+                  {(["CUSTOMER", "OWNER"] as const).map((value) => (
                     <Pressable
                       key={value}
                       style={[
@@ -1532,6 +1577,7 @@ export default function App() {
                           const result = await api.updateMe({ role: value });
                           setUser(result.user);
                           setRole(value);
+                          setAccessInfo(null);
                           notify("Account role updated.");
                         } catch (error) {
                           notify(
@@ -1548,24 +1594,11 @@ export default function App() {
                           user.role === value && s.roleChipTextActive,
                         ]}
                       >
-                        {value === "CUSTOMER"
-                          ? "Customer"
-                          : value === "OWNER"
-                            ? "Owner"
-                            : "Broker"}
+                        {value === "CUSTOMER" ? "Customer" : "Owner"}
                       </Text>
                     </Pressable>
                   ))}
                 </View>
-                {user.role === "BROKER" && (
-                  <View style={s.verificationCard}>
-                    <Text style={s.verificationText}>
-                      {user.brokerVerifiedAt
-                        ? "Broker verified."
-                        : "Broker credentials need admin review before listings can publish."}
-                    </Text>
-                  </View>
-                )}
                 <Text style={[s.sectionTitle, s.myListingHeading]}>
                   My listings
                 </Text>
@@ -1691,7 +1724,7 @@ export default function App() {
             <ScrollView contentContainerStyle={s.detailScrollContent}>
               <View style={s.detailTopBar}>
                 <View style={s.detailBrand}>
-                  <Text style={s.detailEyebrow}>HOMEKIND · VERIFIED HOMES</Text>
+                  <Text style={s.detailEyebrow}>MATCHMYNEST · VERIFIED HOMES</Text>
                   <Text style={s.detailUpdated}>{selected.updated}</Text>
                 </View>
                 <Pressable
@@ -1926,7 +1959,7 @@ export default function App() {
                       <View style={s.detailDealHeadingCopy}>
                         <Text style={s.detailSectionTitle}>About this home</Text>
                         <Text style={s.detailSectionHint}>
-                          A note from the owner or broker
+                          A note for the owner
                         </Text>
                       </View>
                     </View>
@@ -1963,7 +1996,7 @@ export default function App() {
                     <View style={s.detailContactCard}>
                       <Text style={s.detailSectionTitle}>Contact advertiser</Text>
                       <Text style={s.detailSectionHint}>
-                        Your subscription includes direct contact options.
+                        Your access pass includes direct contact options.
                       </Text>
                       <View style={s.detailContactActions}>
                         {[
@@ -2013,7 +2046,7 @@ export default function App() {
                     <View style={s.detailDealHeadingCopy}>
                       <Text style={s.detailSectionTitle}>Unlock this home</Text>
                       <Text style={s.detailSectionHint}>
-                        Full property details and direct owner contact are for subscribers. Owners see aggregate viewer counts, not identities.
+                        Full property details and direct owner contact are available with an access pass. Owners see aggregate viewer counts, not identities.
                       </Text>
                     </View>
                   </View>
@@ -2023,16 +2056,16 @@ export default function App() {
                         Verify your email to continue
                       </Text>
                     </Pressable>
-                  ) : subscriptionInfo?.active ? (
+                  ) : accessInfo?.active ? (
                     <Pressable
                       style={s.secondaryButton}
-                      onPress={refreshSubscription}
+                      onPress={refreshAccess}
                     >
                       <Text style={s.secondaryText}>Refresh access</Text>
                     </Pressable>
-                  ) : subscriptionInfo?.plans.length ? (
+                  ) : accessInfo?.plans.length ? (
                     <View style={s.detailPlanList}>
-                      {subscriptionInfo.plans.map((plan) => (
+                      {accessInfo.plans.map((plan) => (
                         <Pressable
                           key={plan.code}
                           disabled={subscriptionBusy}
@@ -2040,20 +2073,20 @@ export default function App() {
                             s.detailPlanButton,
                             subscriptionBusy && s.disabledButton,
                           ]}
-                          onPress={() => startSubscription(plan.code)}
+                          onPress={() => startAccessPurchase(plan.code)}
                         >
                           <Text style={s.detailPlanTitle}>
                             {plan.label} · ₹{plan.amount}
                           </Text>
                           <Text style={s.detailPlanAction}>
-                            {subscriptionBusy ? "Opening…" : "Subscribe"}
+                            {subscriptionBusy ? "Opening…" : "Buy access"}
                           </Text>
                         </Pressable>
                       ))}
                       <Pressable
                         disabled={subscriptionBusy}
                         style={s.authBackButton}
-                        onPress={refreshSubscription}
+                        onPress={refreshAccess}
                       >
                         <Text style={s.manageAction}>
                           {subscriptionBusy
@@ -2064,7 +2097,7 @@ export default function App() {
                     </View>
                   ) : (
                     <Text style={s.verificationText}>
-                      Loading subscription options…
+                      Loading access options…
                     </Text>
                   )}
                 </View>
@@ -2126,15 +2159,15 @@ export default function App() {
                   style={s.detailPrimaryAction}
                   onPress={() => {
                     if (!user) openAuth();
-                    else if (!subscriptionInfo?.active) {
-                      void loadSubscription().catch((error) =>
+                    else if (!accessInfo?.active) {
+                      void loadAccess().catch((error) =>
                         notify(
                           error instanceof Error
                             ? error.message
-                            : "Could not load subscription options.",
+                            : "Could not load access options.",
                         ),
                       );
-                    } else void refreshSubscription();
+                    } else void refreshAccess();
                   }}
                 >
                   <Ionicons name="lock-open-outline" size={17} color={C.white} />
@@ -2613,46 +2646,9 @@ export default function App() {
                 )}
                 <Text style={s.fieldLabel}>Phone verified</Text>
                 <Text style={s.verificationText}>{user?.phone}</Text>
-                <Text style={s.fieldLabel}>You are listing as</Text>
-                <View style={s.roleRow}>
-                  <Pressable
-                    style={[
-                      s.roleChip,
-                      listingRole === "OWNER" && s.roleChipActive,
-                    ]}
-                    onPress={() => setListingRole("OWNER")}
-                  >
-                    <Text
-                      style={[
-                        s.roleChipText,
-                        listingRole === "OWNER" && s.roleChipTextActive,
-                      ]}
-                    >
-                      Owner / landlord
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    style={[
-                      s.roleChip,
-                      listingRole === "BROKER" && s.roleChipActive,
-                    ]}
-                    onPress={() => setListingRole("BROKER")}
-                  >
-                    <Text
-                      style={[
-                        s.roleChipText,
-                        listingRole === "BROKER" && s.roleChipTextActive,
-                      ]}
-                    >
-                      Broker
-                    </Text>
-                  </Pressable>
-                </View>
                 <View style={s.verificationCard}>
                   <Text style={s.verificationText}>
-                    {listingRole === "BROKER" && !user?.brokerVerifiedAt
-                      ? "Broker credentials must be reviewed before you can submit listings. Choose Owner / landlord if you own or manage this home."
-                      : "Phone verification is complete. New listings stay hidden until an admin reviews the advertiser and approves the listing."}
+                    New listings stay hidden until an admin reviews and approves them.
                   </Text>
                 </View>
               </>
@@ -2661,19 +2657,11 @@ export default function App() {
               disabled={
                 busy ||
                 uploadingImages ||
-                uploadingVideos ||
-                (listingStep > 1 &&
-                  listingRole === "BROKER" &&
-                  !user?.brokerVerifiedAt)
+                uploadingVideos
               }
               style={[
                 s.searchButton,
-                (busy ||
-                  uploadingImages ||
-                  uploadingVideos ||
-                  (listingStep > 1 &&
-                    listingRole === "BROKER" &&
-                    !user?.brokerVerifiedAt)) &&
+                (busy || uploadingImages || uploadingVideos) &&
                   s.disabledButton,
               ]}
               onPress={() =>
@@ -2740,7 +2728,7 @@ export default function App() {
                 : authStep === "code"
                   ? `Enter the one-time code sent to ${phone}. We’ll find your account after verification.`
                   : authStep === "email"
-                    ? "Email verification is required to finish sign-in and unlock Homekind features."
+                    ? "Email verification is required to finish sign-in and unlock MatchMyNest features."
                     : "Your phone is verified. Add your details and a verified email to create your account."}
             </Text>
             {authStep === "phone" ? (
@@ -2823,7 +2811,7 @@ export default function App() {
                 />
                 <Text style={s.fieldLabel}>I am a</Text>
                 <View style={s.roleRow}>
-                  {(["CUSTOMER", "OWNER", "BROKER"] as const).map((value) => (
+                  {(["CUSTOMER", "OWNER"] as const).map((value) => (
                     <Pressable
                       key={value}
                       style={[s.roleChip, role === value && s.roleChipActive]}
@@ -2835,40 +2823,22 @@ export default function App() {
                           role === value && s.roleChipTextActive,
                         ]}
                       >
-                        {value === "CUSTOMER"
-                          ? "Customer"
-                          : value === "OWNER"
-                            ? "Owner"
-                            : "Broker"}
+                        {value === "CUSTOMER" ? "Customer" : "Owner"}
                       </Text>
                     </Pressable>
                   ))}
                 </View>
-                {role === "BROKER" && (
-                  <>
-                    <Text style={s.fieldLabel}>Brokerage company name</Text>
-                    <TextInput
-                      value={companyName}
-                      onChangeText={setCompanyName}
-                      placeholder="Company name"
-                      autoCapitalize="words"
-                      style={s.formInput}
-                    />
-                  </>
-                )}
                 <Pressable
                   disabled={
                     busy ||
                     !fullName.trim() ||
-                    !email.trim() ||
-                    (role === "BROKER" && !companyName.trim())
+                    !email.trim()
                   }
                   style={[
                     s.searchButton,
                     (busy ||
                       !fullName.trim() ||
-                      !email.trim() ||
-                      (role === "BROKER" && !companyName.trim())) &&
+                      !email.trim()) &&
                       s.disabledButton,
                   ]}
                   onPress={completeSignup}
