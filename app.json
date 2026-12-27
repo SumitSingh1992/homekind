@@ -5,10 +5,10 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
     "plugins": [
       "expo-secure-store",
-      "expo-video"
+      "expo-video",
+      "expo-font"
     ],
     "ios": {
       "bundleIdentifier": "com.sumit.singh1312.matchmynest",
@@ -23,7 +23,6 @@
       }
     },
     "android": {
-      "edgeToEdgeEnabled": true,
       "package": "com.sumit_singh1312.homekindmobile"
     },
     "web": {
